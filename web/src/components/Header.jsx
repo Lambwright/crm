@@ -9,6 +9,7 @@ const APP_LINKS = [
   { name: "HANDOFF", url: "https://lambwright.github.io/handoff/" },
   { name: "LEDGER", url: "https://lambwright.github.io/ledger/" },
   { name: "CRM", url: "https://lambwright.github.io/crm/" },
+  { name: "SURVEY", url: "https://lambwright.github.io/survey/" },
 ];
 // The suite's admin/settings app: "HELM" for people who administer things, "Settings" for everyone else
 // (auth-worker sends user.helmName).
