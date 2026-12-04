@@ -3057,7 +3057,7 @@ async function handleProcoreSync(request, sql) {
     if (!bid) continue;
     // The Procore company number of this bid's customer, when HANDOFF sends it (row.customer_company_id):
     // the real identity of the CRM company, so it is copied onto the company if the company has none.
-    if (bid.company_id && /^d{1,18}$/.test(String(row.customer_company_id ?? ""))) companyPcIds.set(bid.company_id, String(row.customer_company_id));
+    if (bid.company_id && /^\d{1,18}$/.test(String(row.customer_company_id ?? ""))) companyPcIds.set(bid.company_id, String(row.customer_company_id));
 
     const newStage = String(row.status || "").toLowerCase();
     const stageKnown = STAGES.includes(newStage);
