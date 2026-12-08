@@ -3,30 +3,28 @@
 // every transition independently. Keep these two lists in sync by hand; there
 // are few enough stages that a shared-package split isn't worth it yet.
 //
-// Order matches Procore's own Bid Board column order (confirmed against a
-// live screenshot, 2026-09), with `rfq` prepended (SCOUT-originated, hasn't
-// necessarily reached Procore's Bid Board yet) and `no_bid` appended
-// (CRM-only, SCOUT declines, no Procore equivalent). `to_do` (S/I Queue)
-// wasn't visible in that screenshot — its position here, right before
-// `complete`, is a guess, flag if it's actually elsewhere on the real board.
+// Keys are Procore's fixed status codes; labels are Einbau's Bid Board names,
+// which estimating can change. Relabelled 2026-11-18 when "On Hold (120 days+)"
+// was added and every name moved down one code (see worker STAGES). `rfq`
+// (SCOUT-side, pre-Procore) and `no_bid` (CRM-only) are CRM's own.
 // "Awarded - Handoff Pending" is NOT a stage — see HANDOFF_STATUS_LABELS
 // below; it's an attribute of `complete` bids, not something a bid moves
 // through the way Procore's own statuses are.
 
 export const STAGE_ORDER = [
-  "rfq", "invitation", "estimating", "bid_submitted", "accepted",
-  "in_progress", "to_do", "complete", "delayed", "lost", "no_bid",
+  "rfq", "invitation", "to_do", "estimating", "bid_submitted", "accepted",
+  "in_progress", "delayed", "complete", "lost", "no_bid",
 ];
 
 export const STAGE_LABELS = {
   rfq: "RFQ",
   invitation: "Invitation",
-  accepted: "Active (30-60 days)",
-  estimating: "Estimating Queue",
-  bid_submitted: "Submitted (30 days)",
-  to_do: "S/I Queue",
+  to_do: "Estimating Queue",
+  estimating: "Submitted (30 days)",
+  bid_submitted: "Active (30-60 days)",
+  accepted: "Active (60-90 days)",
+  in_progress: "On Hold (120 days+)",
   delayed: "Watch List",
-  in_progress: "Active (60-90+ days)",
   lost: "Lost ENA / CNA",
   complete: "Awarded",
   no_bid: "No Bid",
@@ -41,7 +39,7 @@ export const HANDOFF_STATUS_LABELS = {
 // collapsed off the kanban board by default (BidBoard filters these out of
 // the column set, not out of the underlying data).
 export const BOARD_STAGES = [
-  "rfq", "invitation", "estimating", "bid_submitted", "accepted", "in_progress", "to_do", "delayed",
+  "rfq", "invitation", "to_do", "estimating", "bid_submitted", "accepted", "in_progress", "delayed",
 ];
 
 // field -> label, shown as inputs when a stage-move requires them. Must match
@@ -50,7 +48,7 @@ export const BOARD_STAGES = [
 // data-collection points (per Ben) — only Lost and Awarded are gated.
 export const STAGE_REQUIREMENTS = {
   no_bid: [["no_bid_reason", "No-Bid Reason", "text"]],
-  bid_submitted: [
+  estimating: [
     ["submitted_date", "Submitted Date", "date"],
     ["submitted_value", "Submitted Value", "number"],
     ["expected_decision_date", "Expected Decision Date", "date"],

@@ -10,14 +10,15 @@
 //
 // Grouped by what's actually true at that point, not by every Procore stage —
 // see stages.js STAGE_LABELS for the display names:
-//   - before the quote goes out (RFQ, Invitation, Estimating Queue, S/I Queue)
-//   - quote just submitted (Submitted)
-//   - quote out for weeks (Active 30-60 / 60-90+ days: the aged buckets)
-//   - on hold (Watch List)
-const PRE_SUBMISSION = new Set(["rfq", "invitation", "estimating", "to_do"]);
-const SUBMITTED = new Set(["bid_submitted"]);
-const AGED = new Set(["accepted", "in_progress"]);
-const ON_HOLD = new Set(["delayed"]);
+// (Procore codes since the 2026-11-18 relabel, see stages.js):
+//   - before the quote goes out (RFQ, Invitation, Estimating Queue = to_do)
+//   - quote just submitted (Submitted = estimating)
+//   - quote out for weeks (Active 30-60 = bid_submitted, Active 60-90 = accepted)
+//   - on hold (On Hold 120 days+ = in_progress, Watch List = delayed)
+const PRE_SUBMISSION = new Set(["rfq", "invitation", "to_do"]);
+const SUBMITTED = new Set(["estimating"]);
+const AGED = new Set(["bid_submitted", "accepted"]);
+const ON_HOLD = new Set(["in_progress", "delayed"]);
 
 function greeting(contactFirstName, variant) {
   const hello = ["Hi", "Hello", "Good day", "Hi there"][variant % 4];

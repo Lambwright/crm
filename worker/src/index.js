@@ -405,38 +405,44 @@ async function checkAssignmentChange(env, settings, user, changes) {
 // walked through what they actually mean day-to-day, so only the two
 // transitions with a real backing requirement (Lost, Awarded) are gated —
 // don't add requirements to the others without confirming they're real.
-// Order matches Procore's own Bid Board column order (confirmed against a
-// live screenshot, 2026-09), with `rfq` prepended (SCOUT-side, pre-Procore)
-// and `no_bid` appended (CRM-only, no Procore equivalent). `to_do` (S/I
-// Queue) wasn't visible in that screenshot (scrolled off-screen, along with
-// `invitation`) — its position here, right before `complete`, is a guess,
-// not confirmed. Flag if it's actually somewhere else on the real board.
+// The keys are Procore's own status codes, which never change; the labels
+// are Einbau's names for them on the Bid Board, which estimating can change.
+// On 2026-11-18 estimating added "On Hold (120 days+)" and every label moved
+// down one status (verified by the SCOUT session against live per-status
+// counts). Since then: to_do = Estimating Queue, estimating = Submitted,
+// bid_submitted = Active 30-60, accepted = Active 60-90, in_progress = On
+// Hold; "S/I Queue" no longer exists. Anything that means "submitted" or
+// "before submission" must follow the labels below, not the code names.
+// `rfq` (SCOUT-side, pre-Procore) and `no_bid` (CRM-only) are CRM's own.
+// Order: SCOUT's verified list, which is the natural board order; the
+// left-to-right order on the real board is not confirmed.
 const STAGES = [
-  "rfq", "invitation", "estimating", "bid_submitted", "accepted",
-  "in_progress", "to_do", "complete", "delayed", "lost", "no_bid",
+  "rfq", "invitation", "to_do", "estimating", "bid_submitted", "accepted",
+  "in_progress", "delayed", "complete", "lost", "no_bid",
 ];
 
-// Procore's own display labels for each raw stage key (Einbau's instance,
-// confirmed live via /estimating/settings — see kickoff prompt). `rfq` and
-// `no_bid` have no Procore equivalent; those two labels are CRM's own.
 const PROCORE_STAGE_LABELS = {
   rfq: "RFQ",
   invitation: "Invitation",
-  accepted: "Active (30-60 days)",
-  estimating: "Estimating Queue",
-  bid_submitted: "Submitted (30 days)",
-  to_do: "S/I Queue",
+  to_do: "Estimating Queue",
+  estimating: "Submitted (30 days)",
+  bid_submitted: "Active (30-60 days)",
+  accepted: "Active (60-90 days)",
+  in_progress: "On Hold (120 days+)",
   delayed: "Watch List",
-  in_progress: "Active (60-90+ days)",
-  lost: "Lost ENA / CNA",
   complete: "Awarded",
+  lost: "Lost ENA / CNA",
   no_bid: "No Bid",
 };
 
+// Open stages after the quote has gone out (Submitted through Watch List).
+const SUBMITTED_STAGES = ["estimating", "bid_submitted", "accepted", "in_progress", "delayed"];
+
 // field -> human label, used to build a clear "missing" error message.
+// The submission details belong to `estimating`, which is "Submitted" since 2026-11-18.
 const STAGE_REQUIREMENTS = {
   no_bid: [["no_bid_reason", "No-Bid Reason"]],
-  bid_submitted: [
+  estimating: [
     ["submitted_date", "Submitted Date"],
     ["submitted_value", "Submitted Value"],
     ["expected_decision_date", "Expected Decision Date"],
@@ -470,15 +476,16 @@ function validateStageTransition(bid, toStage, payload) {
 // never overwrites a real future date someone deliberately chose. No entry
 // = closed stage, no cadence.
 // ---------------------------------------------------------------------------
+// Keyed by Procore code; the comments give each one's current Bid Board name.
 const DEFAULT_CADENCE_DAYS = {
   rfq: 3,
   invitation: 3,
-  estimating: 5,
-  bid_submitted: 7,
-  to_do: 7,
-  accepted: 14,
-  in_progress: 14,
-  delayed: 14,
+  to_do: 5,          // Estimating Queue
+  estimating: 7,     // Submitted (30 days)
+  bid_submitted: 14, // Active (30-60 days)
+  accepted: 14,      // Active (60-90 days)
+  in_progress: 14,   // On Hold (120 days+)
+  delayed: 14,       // Watch List
 };
 
 // "Today" is a calendar day in someone's time zone, not in UTC: after about 8 pm Eastern the UTC date is
@@ -698,11 +705,12 @@ async function handleScoutIntake(request, sql) {
       returning *`)[0];
   }
 
-  // A fresh intake starts at `rfq`, unless SCOUT already pushed it to the
-  // Procore Bid Board in the same submit (push_to_bid checked, so it hands
-  // back a real procore_bid_board_id) — that's Procore's own native pre-bid
-  // status, `invitation`, not CRM's pre-Procore placeholder.
-  const initialStage = qualification_result === "no_bid" ? "no_bid" : (procore_bid_board_id ? "invitation" : "rfq");
+  // A fresh intake that SCOUT already put on the Procore Bid Board (it hands
+  // back a real procore_bid_board_id) starts in the Estimating Queue (`to_do`
+  // since 2026-11-18), where SCOUT's new bids belong (Ben, 2026-12-08). The
+  // Procore sync corrects it if Procore says otherwise. Without an id it is
+  // still `rfq` until SCOUT creates the bid itself and always sends the id.
+  const initialStage = qualification_result === "no_bid" ? "no_bid" : (procore_bid_board_id ? "to_do" : "rfq");
 
   const existingBid = await sql`select * from bids where rfq_ref = ${rfq_ref} limit 1`;
   let bid;
@@ -931,11 +939,11 @@ async function companyWinStats(sql, companyId) {
   const [myOpen] = await sql`
     select count(*)::int as n, coalesce(sum(estimated_value) filter (where estimated_value > 0), 0)::float as value,
       count(*) filter (where estimated_value > 0)::int as valued
-    from bids where company_id = ${companyId} and stage in ('bid_submitted', 'accepted', 'in_progress', 'to_do', 'delayed') and source_archived = false`;
+    from bids where company_id = ${companyId} and stage in ('estimating', 'bid_submitted', 'accepted', 'in_progress', 'delayed') and source_archived = false`;
   const [allOpen] = await sql`
     select count(*)::int as n, coalesce(sum(estimated_value) filter (where estimated_value > 0), 0)::float as value,
       count(*) filter (where estimated_value > 0)::int as valued
-    from bids where stage in ('bid_submitted', 'accepted', 'in_progress', 'to_do', 'delayed') and source_archived = false`;
+    from bids where stage in ('estimating', 'bid_submitted', 'accepted', 'in_progress', 'delayed') and source_archived = false`;
   const avg = (sum, n) => (n > 0 ? sum / n : null);
   const pipelineRate = (w, l, o) => (w + l + o > 0 ? w / (w + l + o) : null);
   const decided = mine.won + mine.lost;
@@ -1588,7 +1596,7 @@ async function handleScoutStats(url, sql) {
 
   // ---- Section B: cohorts by when the bid arrived (not period-filtered) ---------
   const startCut = new Date(PREQUAL_START + "T00:00:00Z").getTime();
-  const MIDLATE = ["bid_submitted", "accepted", "in_progress", "to_do", "delayed"];
+  const MIDLATE = SUBMITTED_STAGES;
   const blank = () => ({ created: 0, complete: 0, lost: 0, midlate: 0, complete_value: 0, lost_value: 0, midlate_value: 0, est_sum: 0, est_n: 0, won_sum: 0, won_n: 0 });
   const cohorts = { before: blank(), after_all: blank(), after_scout: blank(), after_other: blank() };
   const addTo = (c, b) => {
@@ -3599,6 +3607,19 @@ SELF_MIGRATIONS.push({
        where c.id = x.company_id and c.procore_vendor_id is null`,
   ],
 });
+SELF_MIGRATIONS.push({
+  // Bid Board relabel of 2026-11-18 (see STAGES): saved follow-up cadences stay with the bucket
+  // they were set for. Old meaning -> new code: Estimating Queue estimating -> to_do, Submitted
+  // bid_submitted -> estimating, Active 30-60 accepted -> bid_submitted, Active 60-90 in_progress
+  // -> accepted; the new On Hold (in_progress) starts with Watch List's value; S/I Queue is gone.
+  id: "028_cadence_follows_bid_board_relabel",
+  statements: ["followup_cadence_days", "followup_cadence_priority"].map((col) =>
+    `update crm_settings set ${col} = jsonb_strip_nulls(jsonb_build_object(
+       'rfq', ${col}->'rfq', 'invitation', ${col}->'invitation', 'to_do', ${col}->'estimating',
+       'estimating', ${col}->'bid_submitted', 'bid_submitted', ${col}->'accepted', 'accepted', ${col}->'in_progress',
+       'in_progress', ${col}->'delayed', 'delayed', ${col}->'delayed'))
+     where ${col} is not null and jsonb_typeof(${col}) = 'object' and ${col} <> '{}'::jsonb`),
+});
 let schemaReady = null;
 function ensureSchema(sql) {
   if (!schemaReady) {
@@ -3747,7 +3768,7 @@ async function handleDashboardSummary(sql, range, { includeArchived = INCLUDE_AR
   // Everything in the customer table is activity IN the period: bids created,
   // bids won, bids lost (by decision date). Created counts every bid, like the
   // Total bids tracked tile; won/lost/open follow the archived rule.
-  const MIDLATE = ["bid_submitted", "accepted", "in_progress", "to_do", "delayed"];
+  const MIDLATE = SUBMITTED_STAGES;
   const popRows = await sql`
     select b.id, b.company_id, b.stage, b.final_value, b.estimated_value, b.created_at, b.source_archived,
       (b.rfq_ref not like 'PROCORE-%') as via_scout, b.scout_tier,

@@ -126,7 +126,7 @@ function AddRule({ people, onAdded }) {
   );
 }
 
-const CADENCE_STAGES = ["rfq", "invitation", "estimating", "bid_submitted", "to_do", "accepted", "in_progress", "delayed"];
+const CADENCE_STAGES = ["rfq", "invitation", "to_do", "estimating", "bid_submitted", "accepted", "in_progress", "delayed"];
 
 function CadenceEditor({ cadence, priorityCadence, holdDays, canEditDirectly, managers, onSaved }) {
   const [editing, setEditing] = useState(false);

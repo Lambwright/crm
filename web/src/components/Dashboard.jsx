@@ -170,7 +170,7 @@ export default function Dashboard() {
               <>
                 Of everything that's actually been bid — bids decided {rangeInfo.phrase}, plus bids created {rangeInfo.phrase} that are
                 still active past the qualification stage (Submitted through Watch List) — what share are wins, counted by {isValue ? "dollar value" : "number of bids"}.
-                RFQ, Invitation and Estimating aren't counted (nothing's been bid yet); {archivedNote}.<br /><br />
+                RFQ, Invitation and Estimating Queue aren't counted (nothing's been bid yet); {archivedNote}.<br /><br />
                 <strong>{show(pipeline?.complete)} Awarded</strong> ÷ (<strong>{show(pipeline?.complete)}</strong> Awarded + <strong>{show(pipeline?.lost)}</strong> Lost + <strong>{show(pipeline?.midlate)}</strong> still active) = <strong>{fmtPct(pipelineRate)}</strong>
               </>
             ) : (
