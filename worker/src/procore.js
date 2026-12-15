@@ -180,3 +180,17 @@ export async function procoreWebhookRemove(env) {
   }
   return { ok: removed.every((r) => r.ok), removed };
 }
+
+// Admin look at one Bid Board record's SHAPE (Ben, 2026-12-15): which fields carry the customer company and
+// the invitation details. Read-only, one call. Contact details are left out; only key names, the company
+// block and short scalar values are returned.
+export async function procoreBidShape(env, id) {
+  const r = await procoreGet(env, `${BID_BOARD_PATH(env)}/${encodeURIComponent(id)}`, { version: "v2.0" });
+  if (!r.ok) return { ok: false, http_status: r.status };
+  const rec = r.data?.data || r.data || {};
+  const scalars = {};
+  for (const [k, v] of Object.entries(rec)) if (v == null || ["string", "number", "boolean"].includes(typeof v)) scalars[k] = typeof v === "string" ? v.slice(0, 80) : v;
+  const objects = {};
+  for (const [k, v] of Object.entries(rec)) if (v && typeof v === "object" && !/contact|email|phone|user/i.test(k)) objects[k] = Array.isArray(v) ? `[array of ${v.length}]` : Object.fromEntries(Object.entries(v).filter(([, x]) => x == null || ["string", "number", "boolean"].includes(typeof x)).map(([a, x]) => [a, typeof x === "string" ? x.slice(0, 80) : x]));
+  return { ok: true, scalars, objects, rate: r.rate };
+}

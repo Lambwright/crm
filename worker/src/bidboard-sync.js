@@ -29,6 +29,7 @@ export function toRow(rec) {
     project_id: rec.project_id ? String(rec.project_id) : null,
     total: Number.isFinite(total) && total > 0 ? total : null,
     due_date: rec.due_date || null,
+    created_at: rec.created_on || null, // Procore calls it created_on
   };
 }
 

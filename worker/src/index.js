@@ -56,6 +56,7 @@
 import { neon } from "@neondatabase/serverless";
 import { readBoardPages, toRow, isActiveRecord } from "./bidboard-sync.js";
 import { procoreConfigured } from "./procore.js";
+import { procoreBidShape } from "./procore.js";
 import { procoreCheck, procoreWebhookRemove, procoreWebhookSetup, procoreWebhookStatus } from "./procore.js";
 
 // ---------------------------------------------------------------------------
@@ -2443,7 +2444,7 @@ async function handleBidsList(url, sql, user) {
   // the top" + highlight behavior (Ben, 2026-09).
   const rows = await sql`
     select b.*, c.name as company_name, c.hot_lead as company_hot_lead,
-      (c.id is null or (coalesce(c.netsuite_customer_id, '') = '' and c.procore_vendor_id is null)) as company_unlinked,
+      (b.stage <> 'invitation' and (c.id is null or (coalesce(c.netsuite_customer_id, '') = '' and c.procore_vendor_id is null))) as company_unlinked,
       (exists(select 1 from bid_emails e where e.bid_id = b.id and e.deleted_at is null)
         or (select count(*) from bid_stage_history h where h.bid_id = b.id) > 1
         or b.next_action is not null) as has_activity
@@ -2461,7 +2462,7 @@ async function handleBidsList(url, sql, user) {
 async function handleBidDetail(id, sql, user) {
   const rows = await sql`
     select b.*, c.name as company_name, c.hot_lead as company_hot_lead, c.blacklisted as company_blacklisted,
-      (c.id is null or (coalesce(c.netsuite_customer_id, '') = '' and c.procore_vendor_id is null)) as company_unlinked,
+      (b.stage <> 'invitation' and (c.id is null or (coalesce(c.netsuite_customer_id, '') = '' and c.procore_vendor_id is null))) as company_unlinked,
       ct.email as contact_email, ct.first_name as contact_first_name, ct.last_name as contact_last_name
     from bids b left join companies c on c.id = b.company_id left join contacts ct on ct.id = b.contact_id
     where b.id = ${id}`;
@@ -3247,6 +3248,19 @@ async function reconcileBoardRows(sql, rows, { dry = false, importNew = false } 
     let i = 1;
     for (const [cid, pc] of companyPcIds) { vals.push("($" + (i++) + "::uuid, $" + (i++) + "::bigint)"); params.push(cid, pc); }
     await sql.query("update companies c set procore_vendor_id = v.pc, updated_at = now() from (values " + vals.join(", ") + ") as v(cid, pc) where c.id = v.cid and c.procore_vendor_id is null", params);
+  }
+  // Bids imported from the board in the last few days were stamped with the import time; Procore's own created date is
+  // the right one (the pipeline's "created in this period" and the follow-up wording both use it).
+  if (!dry) {
+    const recent = await sql`select b.procore_bid_board_id as pid from bids b where b.created_at > now() - interval '3 days'
+      and exists (select 1 from bid_stage_history h where h.bid_id = b.id and h.note like 'Imported from the Procore Bid Board%')`;
+    const made = new Map(rows.map((r) => [r.id, r.created_at]));
+    const pairs = recent.map((r) => [r.pid, made.get(r.pid)]).filter(([, d]) => d);
+    if (pairs.length) {
+      const vals = []; const params = []; let i = 1;
+      for (const [pid, d] of pairs) { vals.push("($" + (i++) + "::text, $" + (i++) + "::timestamptz)"); params.push(pid, d); }
+      await sql.query("update bids b set created_at = v.d from (values " + vals.join(", ") + ") as v(pid, d) where b.procore_bid_board_id = v.pid and b.created_at > v.d", params);
+    }
   }
   return finish();
 }
@@ -4603,13 +4617,19 @@ async function handleRequest(request, env) {
         const events = await sql`select id, received_at, resource_name, event_type, resource_id, payload from procore_webhook_events order by id desc limit 30`;
         return withRefresh(json({ hook: await procoreWebhookStatus(env), events }));
       }
+      if (url.pathname === "/admin/procore-bid" && request.method === "GET") {
+        if (!isCrmAdmin(auth.user)) return withRefresh(forbidden("Admin access required."));
+        const bidId = url.searchParams.get("id") || "";
+        if (!/^\d{1,20}$/.test(bidId)) return withRefresh(json({ error: "id must be the numeric board id" }, 400));
+        return withRefresh(json(await procoreBidShape(env, bidId)));
+      }
       if (url.pathname === "/admin/bidboard-sync" && request.method === "GET") {
         if (!isCrmAdmin(auth.user)) return withRefresh(forbidden("Admin access required."));
         const st = await bbState(sql);
         const pageList = Object.entries(st.pages || {}).map(([p, v]) => ({ page: Number(p), ...v })).sort((a, b) => a.page - b.page);
         const [un] = await sql`select count(*)::int as n, count(*) filter (where b.company_id is null)::int as no_company
           from bids b left join companies c on c.id = b.company_id
-          where b.stage not in ('complete', 'lost', 'no_bid') and b.source_archived = false
+          where b.stage not in ('complete', 'lost', 'no_bid', 'invitation') and b.source_archived = false
             and (c.id is null or (coalesce(c.netsuite_customer_id, '') = '' and c.procore_vendor_id is null))`;
         return withRefresh(json({ open_bids_company_unlinked: un.n, of_which_no_company: un.no_company, enabled: st.enabled, import_new: st.import_new, last_full_at: st.last_full_at, backoff_until: st.backoff_until, hour: st.hour, last_run: st.last_run, pages: { total: pageList.length, with_active: pageList.filter((p) => p.active > 0).length, active_by_page: pageList.map((p) => p.active) } }));
       }
