@@ -11,6 +11,10 @@
 // below; it's an attribute of `complete` bids, not something a bid moves
 // through the way Procore's own statuses are.
 
+// A stage move made in CRM only changes CRM, and the next Bid Board sync puts it back (Procore is the source of
+// truth). Moves stay switched off until CRM can write the stage to Procore first (Ben, 2026-12-15).
+export const STAGE_MOVES_ENABLED = false;
+
 export const STAGE_ORDER = [
   "rfq", "invitation", "to_do", "estimating", "bid_submitted", "accepted",
   "in_progress", "delayed", "complete", "lost", "no_bid",

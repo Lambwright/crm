@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api } from "../api.js";
-import { BOARD_STAGES, STAGE_LABELS, STAGE_REQUIREMENTS } from "../stages.js";
+import { BOARD_STAGES, STAGE_LABELS, STAGE_MOVES_ENABLED, STAGE_REQUIREMENTS } from "../stages.js";
 import BidDetail from "./BidDetail.jsx";
 
 // A follow-up date is a plain calendar day (no time), shown like "Dec 9". The server sends it as a
@@ -18,7 +18,7 @@ const SORTS = {
 
 export default function BidBoard({ user, access, assignableUsers = [], onNotificationsChanged }) {
   const can = access?.can;
-  const canMove = can?.move_stages ?? true; // cosmetic; the worker enforces it
+  const canMove = STAGE_MOVES_ENABLED && (can?.move_stages ?? true); // cosmetic; the worker enforces it
   const [bids, setBids] = useState([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);

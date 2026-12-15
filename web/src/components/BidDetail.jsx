@@ -4,7 +4,7 @@ import Loading from "./Loading.jsx";
 import ProcoreContacts from "./ProcoreContacts.jsx";
 import ScoutRecord from "./ScoutRecord.jsx";
 import { buildFollowUpDraft, variantCount } from "../followupTemplates.js";
-import { HANDOFF_STATUS_LABELS, STAGE_LABELS, STAGE_ORDER, STAGE_REQUIREMENTS } from "../stages.js";
+import { HANDOFF_STATUS_LABELS, STAGE_LABELS, STAGE_MOVES_ENABLED, STAGE_ORDER, STAGE_REQUIREMENTS } from "../stages.js";
 
 const CONTACT_LABEL = { call: "Phone call", meeting: "In person", text: "Text / chat", other: "Other contact" };
 const CONTACT_ICON = { call: "📞", meeting: "🤝", text: "💬", other: "•" };
@@ -41,7 +41,7 @@ export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, 
   const [variant, setVariant] = useState(() => Math.floor(Math.random() * 1000));
   // Role matrix (GET /access). Cosmetic only — the worker enforces both of
   // these regardless. Undefined (legacy mode, or /access not loaded) = allowed.
-  const canMove = can?.move_stages ?? true;
+  const canMove = STAGE_MOVES_ENABLED && (can?.move_stages ?? true);
   const canAssign = can?.assign ?? true;
 
   function load() {
@@ -344,7 +344,7 @@ export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, 
               {STAGE_ORDER.map((s) => <option key={s} value={s}>{STAGE_LABELS[s]}</option>)}
             </select>
           ) : (
-            <span className="stage-select" style={{ cursor: "default" }}>{STAGE_LABELS[bid.stage]}</span>
+            <span className="stage-select" style={{ cursor: "default" }} title="Read-only here for now: change the stage on the Procore Bid Board and CRM picks it up within the hour.">{STAGE_LABELS[bid.stage]}</span>
           )}
         </div>
         {canMove && toStage && toStage !== bid.stage && (

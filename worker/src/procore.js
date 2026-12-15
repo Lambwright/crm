@@ -194,3 +194,47 @@ export async function procoreBidShape(env, id) {
   for (const [k, v] of Object.entries(rec)) if (v && typeof v === "object" && !/contact|email|phone|user/i.test(k)) objects[k] = Array.isArray(v) ? `[array of ${v.length}]` : Object.fromEntries(Object.entries(v).filter(([, x]) => x == null || ["string", "number", "boolean"].includes(typeof x)).map(([a, x]) => [a, typeof x === "string" ? x.slice(0, 80) : x]));
   return { ok: true, scalars, objects, rate: r.rate };
 }
+
+// ---------------------------------------------------------------------------
+// WRITE TEST (Ben, 2026-12-15): change one Bid Board bid's status, to learn how Procore wants it done.
+// Only bid ids on this list can be written, and only by an admin through /admin/procore-bid-status.
+// The real "CRM moves a bid" feature is separate and will replace this.
+// ---------------------------------------------------------------------------
+export const WRITE_TEST_BID_IDS = ["562949956361790"];
+export const BID_STATUSES = ["INVITATION", "TO_DO", "ESTIMATING", "BID_SUBMITTED", "ACCEPTED", "IN_PROGRESS", "DELAYED", "COMPLETE", "LOST"];
+
+export async function procoreSend(env, method, path, body, { version = "v2.0", contentType = "application/merge-patch+json" } = {}) {
+  const url = `${env.PROCORE_API_BASE}/rest/${version}${path}`;
+  const send = async (token) => fetch(url, {
+    method,
+    headers: { Authorization: `Bearer ${token}`, Accept: "application/json", "Content-Type": contentType, "Procore-Company-Id": env.PROCORE_COMPANY_ID },
+    body: JSON.stringify(body),
+  });
+  let res = await send(await getToken(env));
+  if (res.status === 401) res = await send(await getToken(env, true));
+  const text = await res.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+  return { ok: res.ok, status: res.status, data, rate: { limit: res.headers.get("x-rate-limit-limit"), remaining: res.headers.get("x-rate-limit-remaining"), reset: res.headers.get("x-rate-limit-reset") } };
+}
+
+// Reads the bid, writes the new status, reads it back. One call each, so 3 in all. Stops at the first thing that isn't right.
+export async function procoreStatusWriteTest(env, id, status, contentType) {
+  if (!WRITE_TEST_BID_IDS.includes(String(id))) return { ok: false, error: "That bid isn't on the write-test list." };
+  if (!BID_STATUSES.includes(status)) return { ok: false, error: "Unknown status." };
+  const path = `${BID_BOARD_PATH(env)}/${id}`;
+  const before = await procoreGet(env, path, { version: "v2.0" });
+  if (!before.ok) return { ok: false, stage: "read_before", http_status: before.status };
+  const b = before.data?.data || before.data;
+  const out = { ok: false, before: { status: b?.status, archived: b?.archived, last_status_change: b?.last_status_change } };
+  if (b?.status === status) return { ...out, ok: true, note: "Already in that status; nothing written." };
+  const w = await procoreSend(env, "PATCH", path, { status }, { contentType });
+  out.write = { http_status: w.status, content_type_sent: contentType || "application/merge-patch+json", response: w.ok ? undefined : JSON.stringify(w.data).slice(0, 400) };
+  if (!w.ok) return out;
+  const after = await procoreGet(env, path, { version: "v2.0" });
+  const a = after.data?.data || after.data;
+  out.after = { status: a?.status, archived: a?.archived, last_status_change: a?.last_status_change };
+  out.ok = a?.status === status;
+  out.rate = after.rate;
+  return out;
+}

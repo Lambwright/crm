@@ -56,7 +56,7 @@
 import { neon } from "@neondatabase/serverless";
 import { readBoardPages, toRow, isActiveRecord } from "./bidboard-sync.js";
 import { procoreConfigured } from "./procore.js";
-import { procoreBidShape } from "./procore.js";
+import { procoreBidShape, procoreStatusWriteTest } from "./procore.js";
 import { procoreCheck, procoreWebhookRemove, procoreWebhookSetup, procoreWebhookStatus } from "./procore.js";
 
 // ---------------------------------------------------------------------------
@@ -4616,6 +4616,11 @@ async function handleRequest(request, env) {
         if (!isCrmAdmin(auth.user)) return withRefresh(forbidden("Admin access required."));
         const events = await sql`select id, received_at, resource_name, event_type, resource_id, payload from procore_webhook_events order by id desc limit 30`;
         return withRefresh(json({ hook: await procoreWebhookStatus(env), events }));
+      }
+      if (url.pathname === "/admin/procore-bid-status" && request.method === "POST") {
+        if (!isCrmAdmin(auth.user)) return withRefresh(forbidden("Admin access required."));
+        const body = await parseBody(request);
+        return withRefresh(json(await procoreStatusWriteTest(env, String(body.id || ""), String(body.status || ""), body.content_type || undefined)));
       }
       if (url.pathname === "/admin/procore-bid" && request.method === "GET") {
         if (!isCrmAdmin(auth.user)) return withRefresh(forbidden("Admin access required."));
