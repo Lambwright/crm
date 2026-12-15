@@ -995,6 +995,17 @@ async function handleCompaniesList(url, sql) {
   return json({ companies: rows });
 }
 
+// Name search for the follow-up rule form (see the routing note): id, name and city only.
+async function handleCompanyPicker(url, sql) {
+  const q = (url.searchParams.get("q") || "").trim();
+  if (q.length < 2) return json({ companies: [] });
+  const rows = await sql`
+    select id, name, city from companies
+    where lower(name) like ${"%" + q.toLowerCase() + "%"}
+    order by name limit 20`;
+  return json({ companies: rows });
+}
+
 async function handleCompanyCreate(request, sql) {
   const body = await parseBody(request);
   if (!body.name || !body.name.trim()) return json({ error: "name is required" }, 400);
@@ -4263,6 +4274,12 @@ async function handleRequest(request, env) {
 
       if (url.pathname === "/rfq-ids/mint" && request.method === "POST") return withRefresh(await handleMintRfqRef(sql, auth.user));
 
+      // A follow-up manager at PM level can't open the Companies tab, but the rule form's client
+      // picker needs to find a client by name. That one read is allowed for them and returns only
+      // id, name and city, never the win history or other company details.
+      if (parts[0] === "companies" && parts.length === 1 && request.method === "GET" && scopeDenied(auth.user) && canSeeFollowupDashboard(auth.user)) {
+        return withRefresh(await handleCompanyPicker(url, sql));
+      }
       if (parts[0] === "companies" || parts[0] === "contacts") {
         const denied = scopeDenied(auth.user);
         if (denied) return withRefresh(denied);
