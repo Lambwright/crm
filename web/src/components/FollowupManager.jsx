@@ -126,20 +126,18 @@ function AddRule({ people, onAdded }) {
   );
 }
 
-const CADENCE_STAGES = ["rfq", "invitation", "to_do", "estimating", "bid_submitted", "accepted", "in_progress", "delayed"];
+const CADENCE_STAGES = ["estimating", "bid_submitted", "accepted", "in_progress", "delayed"];
 
 function CadenceEditor({ cadence, priorityCadence, holdDays, canEditDirectly, managers, onSaved }) {
   const [editing, setEditing] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [draft, setDraft] = useState({});
   const [draftPriority, setDraftPriority] = useState({});
-  const [draftHold, setDraftHold] = useState("15");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
   const start = () => {
     setDraft(Object.fromEntries(CADENCE_STAGES.map((k) => [k, String(cadence[k] ?? "")])));
     setDraftPriority(Object.fromEntries(CADENCE_STAGES.map((k) => [k, String((priorityCadence || {})[k] ?? "")])));
-    setDraftHold(String(holdDays ?? 15));
     setError(null);
     setEditing(true);
   };
@@ -149,7 +147,7 @@ function CadenceEditor({ cadence, priorityCadence, holdDays, canEditDirectly, ma
       await api.saveCadence(
         Object.fromEntries(CADENCE_STAGES.map((k) => [k, Number(draft[k])])),
         Object.fromEntries(CADENCE_STAGES.map((k) => [k, Number(draftPriority[k])])),
-        Number(draftHold),
+        Number(holdDays ?? 15),
       );
       setEditing(false);
       await onSaved();
@@ -177,9 +175,8 @@ function CadenceEditor({ cadence, priorityCadence, holdDays, canEditDirectly, ma
         </tbody>
       </table>
       <p className="field-help" style={{ marginTop: 8 }}>
-        New bids belong to estimating alone for their first{" "}
-        {editing ? <input type="number" min="0" max="60" value={draftHold} onChange={(e) => setDraftHold(e.target.value)} style={{ width: 56 }} /> : <strong>{holdDays ?? 15}</strong>} days:
-        they aren't flagged as unassigned and the auto-assignment rules leave them alone. After that they need an owner.
+        A bid that hasn't been quoted yet (RFQ, Invitation, Estimating Queue) has no follow-ups at all. While the quote is fresh, in Submitted (30 days), only the estimators follow up: it isn't flagged as unassigned and the auto-assignment rules leave it alone.
+        From Active (30-60 days) on it needs an owner, and anyone with PM access can have it.
       </p>
       {editing && (
         <div style={{ marginTop: 8 }}>
@@ -250,7 +247,7 @@ export default function FollowupManager() {
         <div className="card"><div className="kv-label">Due today</div><div className="kv-value mono stat">{summary.due_today}</div></div>
         <div className="card"><div className="kv-label">No follow-up date</div><div className="kv-value mono stat">{summary.never_set}</div></div>
         <div className="card"><div className="kv-label">Unassigned</div><div className="kv-value mono stat">{summary.unassigned}</div></div>
-        <div className="card"><div className="kv-label">New, with estimating</div><div className="kv-value mono stat">{summary.estimating_hold}</div></div>
+        <div className="card"><div className="kv-label">With estimating (quote just out)</div><div className="kv-value mono stat">{summary.estimating_hold}</div></div>
       </div>
 
       <div className="card-title">Team progress</div>
@@ -344,7 +341,7 @@ export default function FollowupManager() {
           <div className="field-help" style={{ marginBottom: 6 }}>
             {preview.assignments.length} bid{preview.assignments.length === 1 ? "" : "s"} would be assigned; {preview.unmatched} with no owner match no rule.
             {preview.skipped && preview.skipped.already_owned > 0 ? ` ${preview.skipped.already_owned} already have an owner and are left alone.` : ""}
-            {preview.skipped && preview.skipped.estimating_hold > 0 ? ` ${preview.skipped.estimating_hold} are new and still with estimating.` : ""}
+            {preview.skipped && preview.skipped.estimating_hold > 0 ? ` ${preview.skipped.estimating_hold} are still with estimating (quote just out).` : ""}
           </div>
           {preview.assignments.length > 0 && (
             <>

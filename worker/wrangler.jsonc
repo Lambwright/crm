@@ -33,7 +33,7 @@
 	// no owner/next action) into the notifications table. Playbook §5.3
 	// Workflow C. Real Teams/email delivery is stubbed — see schema.sql.
 	"triggers": {
-		"crons": ["0 13 * * *"]
+		"crons": ["0 13 * * *", "0 * * * *"]
 	},
 	// A Worker calling another Worker's *.workers.dev URL over plain fetch() gets
 	// blocked with Cloudflare error 1042 — service bindings are the supported

@@ -54,7 +54,9 @@
 //    row (netsuite_sync_status/netsuite_sync_error) and never blocks the save.
 
 import { neon } from "@neondatabase/serverless";
-import { procoreCheck, procoreWebhookSetup, procoreWebhookStatus } from "./procore.js";
+import { readBoardPages, toRow, isActiveRecord } from "./bidboard-sync.js";
+import { procoreConfigured } from "./procore.js";
+import { procoreCheck, procoreWebhookRemove, procoreWebhookSetup, procoreWebhookStatus } from "./procore.js";
 
 // ---------------------------------------------------------------------------
 // HTTP plumbing
@@ -240,6 +242,17 @@ function reportRefusal(request, env, ctx, status) {
 // dashboard, bulk assignment and ownership of the assignment rules.
 const CRM_LEVELS = ["admin", "estimator", "pm"];
 const isEstLevel = (level) => level === "admin" || level === "estimator";
+// Ben, 2026-12-15: until a quote has gone out (Invitation, Estimating Queue, and the SCOUT-side RFQ) a bid
+// belongs to the estimators: only they start its follow-ups. From "Submitted (30 days)" on it needs a
+// follow-up owner and anyone with PM access can have it. This replaces the old 15-day hold.
+// Revised the same day: before a quote has gone out (RFQ, Invitation, Estimating Queue) there is nothing to
+// follow up, so those bids have no follow-up features at all (no date, no list, no owner). While the quote is
+// freshly out ("Submitted (30 days)") only estimators follow up. From "Active (30-60 days)" anyone with PM access can.
+const NO_FOLLOWUP_STAGES = ["rfq", "invitation", "to_do"];
+const ESTIMATOR_STAGES = ["estimating"];
+const noFollowups = (bid) => NO_FOLLOWUP_STAGES.includes(bid.stage)
+  ? json({ error: "no_followups_yet", detail: "This bid hasn't been quoted yet, so there is nothing to follow up. Follow-ups start once the quote is out." }, 422)
+  : null;
 const EXTRA_FOLLOWUP_MANAGER = "followup_manager";
 const extrasOf = (user) => (Array.isArray(user && user._extras) ? user._extras : []);
 const isFollowupManager = (user) => extrasOf(user).includes(EXTRA_FOLLOWUP_MANAGER);
@@ -383,14 +396,18 @@ async function eligibleAssignees(env, user) {
 // Changing a bid's owner/estimator. `changes` is [[field, newValue, oldValue]];
 // only a real change counts — re-sending the current value is not an
 // assignment. Returns null if fine, else a 4xx Response.
-async function checkAssignmentChange(env, settings, user, changes) {
+async function checkAssignmentChange(env, settings, user, changes, stage = null) {
   const real = changes.filter(([, next, prev]) => (next || null) !== (prev || null));
   if (!real.length) return null;
   if (!canAssignFollowups(user)) return forbidden("Only estimators, admins and follow-up managers can assign follow-ups.");
-  const eligible = new Set((await eligibleAssignees(env, user)).map((p) => p.username));
+  const people = await eligibleAssignees(env, user);
+  const eligible = new Set(people.map((p) => p.username));
   for (const [field, next] of real) {
     if (next && !eligible.has(next)) {
       return json({ error: "not_assignable", detail: `"${next}" can't be assigned follow-ups; they need CRM access at PM level or above.` }, 422);
+    }
+    if (next && field === "owner_username" && ESTIMATOR_STAGES.includes(stage) && !isEstLevel(people.find((p) => p.username === next)?.level)) {
+      return json({ error: "estimators_only", detail: `This bid hasn't been quoted yet, so only estimators can own its follow-ups. It opens up to others once it reaches "${PROCORE_STAGE_LABELS.bid_submitted}".` }, 422);
     }
   }
   return null;
@@ -479,9 +496,9 @@ function validateStageTransition(bid, toStage, payload) {
 // ---------------------------------------------------------------------------
 // Keyed by Procore code; the comments give each one's current Bid Board name.
 const DEFAULT_CADENCE_DAYS = {
-  rfq: 3,
-  invitation: 3,
-  to_do: 5,          // Estimating Queue
+  rfq: 0,            // no follow-ups before a quote is out
+  invitation: 0,
+  to_do: 0,          // Estimating Queue
   estimating: 7,     // Submitted (30 days)
   bid_submitted: 14, // Active (30-60 days)
   accepted: 14,      // Active (60-90 days)
@@ -511,6 +528,7 @@ const userToday = (user) => todayIn(user && user.timezone);
 // (settings-over-defaults) map from getCrmSettings, not the constant
 // directly, so this stays runtime-tunable.
 function autoFollowUpDate(cadenceDays, stage, existingDateStr, { force = false, factor = 1, today = todayIso() } = {}) {
+  if (NO_FOLLOWUP_STAGES.includes(stage)) return null; // nothing to follow up before a quote is out
   const cadence = cadenceDays[stage];
   if (!cadence) return existingDateStr ?? null;
   if (!force && existingDateStr && existingDateStr >= today) return existingDateStr;
@@ -602,7 +620,7 @@ async function pushHotLeadToNetSuite(env, company) {
 // Identity is the Procore company number and the NetSuite customer number; the name is only a fallback (Ben,
 // 2026-11-18). A company found by any route is given a number it was missing, so SCOUT-origin companies stop
 // being plain text.
-async function findOrCreateCompany(sql, { name, procore_vendor_id, netsuite_customer_id }) {
+async function findOrCreateCompany(sql, { name, procore_vendor_id, netsuite_customer_id, create = true }) {
   if (!name || !name.trim()) throw new Error("company name is required");
   const pcId = /^\d{1,18}$/.test(String(procore_vendor_id ?? "")) ? String(procore_vendor_id) : null;
   const nsId = /^\d{1,12}$/.test(String(netsuite_customer_id ?? "")) ? String(netsuite_customer_id) : null;
@@ -629,6 +647,7 @@ async function findOrCreateCompany(sql, { name, procore_vendor_id, netsuite_cust
     const same = all.filter((c) => nsNorm(c.name) === key);
     if (same.length === 1) return adopt(same[0]);
   }
+  if (!create) return null; // look-up only: never make a company out of a typed name (Ben, 2026-12-15)
   const [created] = await sql`
     insert into companies (name, procore_vendor_id, netsuite_customer_id)
     values (${name.trim()}, ${pcId}::bigint, ${nsId})
@@ -1984,14 +2003,13 @@ async function handleFollowupDashboard(env, sql, user) {
   if (!canSeeFollowupDashboard(user)) return forbidden("The follow-up dashboard isn't available to your role.");
   const people = await loadFollowupPeople(env, user);
   const settings = await getCrmSettings(sql);
-  const hold = settings.estimatingHoldDays;
   const bids = await sql`
     select b.id, b.project_name, b.stage, b.owner_username, b.estimator_username, b.next_action_date, b.created_at,
       b.chase_slowed, (b.priority_bid or b.scout_tier = 'A' or (coalesce(c.hot_lead, false) and not coalesce(c.blacklisted, false))) as priority,
-      (b.created_at >= now() - make_interval(days => ${hold})) as estimating_hold,
+      (b.stage = 'estimating') as estimating_hold,
       c.name as company_name, c.region as company_region, c.province as company_province
     from bids b left join companies c on c.id = b.company_id
-    where b.stage in ('rfq', 'invitation', 'accepted', 'estimating', 'bid_submitted', 'to_do', 'delayed', 'in_progress')
+    where b.stage in ('estimating', 'bid_submitted', 'accepted', 'in_progress', 'delayed')
       and b.source_archived = false
     order by b.next_action_date nulls first limit 1500`;
   const t = userToday(user);
@@ -2047,19 +2065,22 @@ async function handleBulkAssign(request, env, sql, user) {
   const ids = Array.isArray(body.bid_ids) ? body.bid_ids.map(String).slice(0, 300) : [];
   if (!ids.length) return json({ error: "bid_ids is required" }, 400);
   const target = body.owner_username || null;
+  let targetIsEst = true;
   if (target) {
-    const eligible = new Set((await eligibleAssignees(env, user)).map((p) => p.username));
-    if (!eligible.has(target)) return json({ error: "not_assignable", detail: `"${target}" can't be assigned follow-ups; they need CRM access at PM level or above.` }, 422);
+    const eligiblePeople = await eligibleAssignees(env, user);
+    if (!eligiblePeople.some((p) => p.username === target)) return json({ error: "not_assignable", detail: `"${target}" can't be assigned follow-ups; they need CRM access at PM level or above.` }, 422);
+    targetIsEst = isEstLevel(eligiblePeople.find((p) => p.username === target)?.level);
   }
-  let n = 0;
+  let n = 0, skippedEstimators = 0;
   for (const id of ids) {
-    const [prev] = await sql`select owner_username from bids where id = ${id} and stage in ('rfq', 'invitation', 'accepted', 'estimating', 'bid_submitted', 'to_do', 'delayed', 'in_progress')`;
+    const [prev] = await sql`select owner_username, stage from bids where id = ${id} and stage in ('estimating', 'bid_submitted', 'accepted', 'in_progress', 'delayed')`;
     if (!prev || (prev.owner_username || null) === target) continue;
+    if (target && !targetIsEst && ESTIMATOR_STAGES.includes(prev.stage)) { skippedEstimators++; continue; }
     await sql`update bids set owner_username = ${target}, updated_at = now() where id = ${id}`;
     await logAssignment(sql, id, prev.owner_username, target, user.username, null);
     n++;
   }
-  return json({ ok: true, assigned: n });
+  return json({ ok: true, assigned: n, skipped_estimators_only: skippedEstimators });
 }
 
 // The rules, in order; the first one that gives a bid an owner wins. By default only bids with no owner that
@@ -2071,14 +2092,13 @@ async function handleBulkAssign(request, env, sql, user) {
 async function planRuleAssignments(env, sql, user, { includeOwned = false } = {}) {
   const people = await eligibleAssignees(env, user);
   const eligible = new Set(people.map((p) => p.username));
-  const { estimatingHoldDays: hold } = await getCrmSettings(sql);
   const rules = (await sql`select * from followup_rules where active order by position, updated_at`);
   const bids = await sql`
     select b.id, b.project_name, b.company_id, b.owner_username, b.estimator_username, b.created_at,
-      (b.created_at >= now() - make_interval(days => ${hold})) as estimating_hold,
+      (b.stage = 'estimating') as estimating_hold,
       c.name as company_name, c.region as company_region, c.province as company_province
     from bids b left join companies c on c.id = b.company_id
-    where b.stage in ('rfq', 'invitation', 'accepted', 'estimating', 'bid_submitted', 'to_do', 'delayed', 'in_progress')
+    where b.stage in ('estimating', 'bid_submitted', 'accepted', 'in_progress', 'delayed')
       and b.source_archived = false`;
   const load = new Map();
   for (const b of bids) { const w = b.owner_username || (b.estimating_hold ? b.estimator_username : null); if (w) load.set(w, (load.get(w) || 0) + 1); }
@@ -2423,6 +2443,7 @@ async function handleBidsList(url, sql, user) {
   // the top" + highlight behavior (Ben, 2026-09).
   const rows = await sql`
     select b.*, c.name as company_name, c.hot_lead as company_hot_lead,
+      (c.id is null or (coalesce(c.netsuite_customer_id, '') = '' and c.procore_vendor_id is null)) as company_unlinked,
       (exists(select 1 from bid_emails e where e.bid_id = b.id and e.deleted_at is null)
         or (select count(*) from bid_stage_history h where h.bid_id = b.id) > 1
         or b.next_action is not null) as has_activity
@@ -2440,6 +2461,7 @@ async function handleBidsList(url, sql, user) {
 async function handleBidDetail(id, sql, user) {
   const rows = await sql`
     select b.*, c.name as company_name, c.hot_lead as company_hot_lead, c.blacklisted as company_blacklisted,
+      (c.id is null or (coalesce(c.netsuite_customer_id, '') = '' and c.procore_vendor_id is null)) as company_unlinked,
       ct.email as contact_email, ct.first_name as contact_first_name, ct.last_name as contact_last_name
     from bids b left join companies c on c.id = b.company_id left join contacts ct on ct.id = b.contact_id
     where b.id = ${id}`;
@@ -2496,7 +2518,8 @@ async function handleBidPatch(id, request, sql, env, user) {
       env, settings, user,
       ["owner_username", "estimator_username"]
         .filter((f) => body[f] !== undefined)
-        .map((f) => [f, body[f], existing[0][f]])
+        .map((f) => [f, body[f], existing[0][f]]),
+      existing[0].stage
     );
     if (denied) return denied;
   }
@@ -2539,7 +2562,8 @@ async function handleBidStageChange(id, request, sql, env, user) {
     env, settings, user,
     ["owner_username", "estimator_username"]
       .filter((f) => body[f] !== undefined)
-      .map((f) => [f, body[f], bid[f]])
+      .map((f) => [f, body[f], bid[f]]),
+    to_stage
   );
   if (assignDenied) return assignDenied;
 
@@ -2858,6 +2882,8 @@ async function handleEmailCreate(bidId, request, sql, user) {
   if (!bidRows.length) return json({ error: "bid_not_found" }, 404);
   const accessDenied = await bidAccess(sql, user, bidRows[0]);
   if (accessDenied) return accessDenied;
+  const tooEarly = noFollowups(bidRows[0]);
+  if (tooEarly) return tooEarly;
   if (!body.direction || !["outbound", "inbound"].includes(body.direction)) {
     return json({ error: "direction must be 'outbound' or 'inbound'" }, 400);
   }
@@ -2948,6 +2974,8 @@ async function handlePriorityToggle(bidId, request, sql, user) {
   if (!bid) return json({ error: "bid_not_found" }, 404);
   const denied = await bidAccess(sql, user, bid);
   if (denied) return denied;
+  const tooEarly = noFollowups(bid);
+  if (tooEarly) return tooEarly;
   const flag = Boolean(body.priority_bid);
   let next = bid.next_action_date ? dayOf(bid.next_action_date) : null;
   if (flag && !["complete", "lost", "no_bid"].includes(bid.stage)) {
@@ -2974,6 +3002,8 @@ async function handleFollowupDateSet(bidId, request, sql, user) {
   if (!bid) return json({ error: "bid_not_found" }, 404);
   const denied = await bidAccess(sql, user, bid);
   if (denied) return denied;
+  const tooEarly = noFollowups(bid);
+  if (tooEarly) return tooEarly;
   const date = String(body.date || "");
   if (!isIsoDay(date)) return json({ error: "date must be YYYY-MM-DD" }, 400);
   if (date < userToday(user)) return json({ error: "date_in_past", detail: "Pick today or a later date." }, 400);
@@ -3024,19 +3054,19 @@ async function handleFollowupsList(url, sql, user) {
   // "My bids only" toggle they had).
   const mine = url.searchParams.get("mine") === "1" || !canSeeAllBids(user);
   const upcoming = url.searchParams.get("upcoming") === "1";
-  const { estimatingHoldDays: hold } = await getCrmSettings(sql);
   // "Mine" = bids I own, plus bids I'm the estimator on while they're still new (estimating alone
   // looks after a bid's first follow-ups). Archived-in-Procore bids are off the board and stay off.
   const rows = await sql`
     select b.*, c.name as company_name, c.hot_lead as company_hot_lead, ct.email as contact_email,
       ct.first_name as contact_first_name, ct.last_name as contact_last_name,
       (b.priority_bid or b.scout_tier = 'A' or (coalesce(c.hot_lead, false) and not coalesce(c.blacklisted, false))) as priority,
-      (b.created_at >= now() - make_interval(days => ${hold})) as estimating_hold
+      (b.stage = 'estimating') as estimating_hold
     from bids b left join companies c on c.id = b.company_id left join contacts ct on ct.id = b.contact_id
-    where b.stage not in ('complete', 'lost', 'no_bid') and b.source_archived = false
+    where b.stage in ('estimating', 'bid_submitted', 'accepted', 'in_progress', 'delayed') and b.source_archived = false
       and (${upcoming}::boolean or b.next_action_date is null or b.next_action_date <= ${userToday(user)}::date)
       and (${mine} = false or b.owner_username = ${user.username}
-        or (b.estimator_username = ${user.username} and b.created_at >= now() - make_interval(days => ${hold})))
+        or (b.estimator_username = ${user.username} and b.stage = 'estimating'))
+      and (${canSeeAllBids(user)}::boolean or b.stage <> 'estimating')
     order by (b.next_action_date is null) desc, b.next_action_date asc
     limit 500`;
   // Colleagues' requests to have a go at a client who isn't answering them.
@@ -3049,19 +3079,19 @@ async function handleFollowupsList(url, sql, user) {
 
 // Numbers for the badges on the Follow-ups and Follow-up manager tabs.
 async function handleFollowupCounts(sql, user) {
-  const { estimatingHoldDays: hold } = await getCrmSettings(sql);
   const [mine] = await sql`
     select count(*)::int as due, count(*) filter (where next_action_date < ${userToday(user)}::date)::int as overdue
-    from bids where stage not in ('complete', 'lost', 'no_bid') and source_archived = false
+    from bids where stage in ('estimating', 'bid_submitted', 'accepted', 'in_progress', 'delayed') and source_archived = false
       and (next_action_date is null or next_action_date <= ${userToday(user)}::date)
-      and (owner_username = ${user.username} or (estimator_username = ${user.username} and created_at >= now() - make_interval(days => ${hold})))`;
+      and (owner_username = ${user.username} or (estimator_username = ${user.username} and stage = 'estimating'))
+      and (${canSeeAllBids(user)}::boolean or stage <> 'estimating')`;
   const [{ n: help }] = await sql`select count(*)::int as n from bid_help_requests where to_user = ${user.username} and status = 'open'`;
   const out = { mine_due: mine.due + help, mine_overdue: mine.overdue, help_requests: help };
   if (canSeeFollowupDashboard(user)) {
     const [all] = await sql`
       select count(*) filter (where next_action_date < ${userToday(user)}::date)::int as overdue,
-        count(*) filter (where owner_username is null and created_at < now() - make_interval(days => ${hold}))::int as unassigned
-      from bids where stage in ('rfq', 'invitation', 'accepted', 'estimating', 'bid_submitted', 'to_do', 'delayed', 'in_progress') and source_archived = false`;
+        count(*) filter (where owner_username is null and stage <> 'estimating')::int as unassigned
+      from bids where stage in ('estimating', 'bid_submitted', 'accepted', 'in_progress', 'delayed') and source_archived = false`;
     out.all_overdue = all.overdue;
     out.unassigned = all.unassigned;
   }
@@ -3104,7 +3134,16 @@ function isSyncCaller(request, env) {
 async function handleProcoreSync(request, sql) {
   const body = await parseBody(request);
   const rows = Array.isArray(body.rows) ? body.rows : [];
-  if (!rows.length) return json({ received: 0, attached: 0, updated: 0 });
+  const r = await reconcileBoardRows(sql, rows);
+  return json({ received: r.received, attached: r.attached, updated: r.updated });
+}
+
+// Brings CRM's bids in line with Bid Board records (HANDOFF's 6-hourly push and CRM's own scan both come here).
+// dry: counts what it would do and writes nothing. importNew: also creates CRM bids for ACTIVE board bids CRM
+// has never heard of (bids made directly in Procore); off unless an admin switches it on.
+async function reconcileBoardRows(sql, rows, { dry = false, importNew = false } = {}) {
+  const out = { received: rows.length, attached: 0, updated: 0, unknown_active: 0, unknown_closed: 0, unknown_archived: 0, imported: 0, moves: [], unknown_sample: [] };
+  if (!rows.length) return out;
 
   const settings = await getCrmSettings(sql);
   const known = await sql`select * from bids where procore_bid_board_id is not null`;
@@ -3121,6 +3160,7 @@ async function handleProcoreSync(request, sql) {
 
   let attached = 0, updated = 0;
   const companyPcIds = new Map();
+  const finish = () => { out.attached = attached; out.updated = updated; return out; };
   for (const row of rows) {
     const boardId = String(row.id);
     let bid = byBoardId.get(boardId);
@@ -3132,12 +3172,27 @@ async function handleProcoreSync(request, sql) {
           (u.company_name || "").trim().toLowerCase() === row.customer_name.trim().toLowerCase()
       );
       if (idx !== -1) {
-        [bid] = await sql`update bids set procore_bid_board_id = ${boardId}, updated_at = now() where id = ${unattached[idx].id} returning *`;
+        if (dry) bid = { ...unattached[idx], procore_bid_board_id: boardId };
+        else [bid] = await sql`update bids set procore_bid_board_id = ${boardId}, updated_at = now() where id = ${unattached[idx].id} returning *`;
         unattached.splice(idx, 1);
         attached++;
       }
     }
-    if (!bid) continue;
+    if (!bid) {
+      const st = String(row.status || "").toUpperCase();
+      if (row.archived) out.unknown_archived++;
+      else if (st === "COMPLETE" || st === "LOST") out.unknown_closed++;
+      else {
+        out.unknown_active++;
+        if (out.unknown_sample.length < 15) out.unknown_sample.push({ name: row.name, customer: row.customer_name, status: st });
+        if (importNew && !dry) {
+          const res = await importProcoreBid(sql, settings, row);
+          if (res === true) out.imported++;
+          else (out.import_skipped ||= []).push({ name: row.name, status: row.status, reason: res });
+        }
+      }
+      continue;
+    }
     // The Procore company number of this bid's customer, when HANDOFF sends it (row.customer_company_id):
     // the real identity of the CRM company, so it is copied onto the company if the company has none.
     if (bid.company_id && /^\d{1,18}$/.test(String(row.customer_company_id ?? ""))) companyPcIds.set(bid.company_id, String(row.customer_company_id));
@@ -3149,6 +3204,11 @@ async function handleProcoreSync(request, sql) {
     const nowArchived = Boolean(row.archived);
     if (!stageChanged && row.status === bid.source_status && !archivedChanged) continue;
 
+    if (dry) {
+      updated++;
+      if (stageChanged && out.moves.length < 40) out.moves.push({ name: bid.project_name, from: bid.stage, to: newStage });
+      continue;
+    }
     const syncPriority = stageChanged ? await bidPriority(sql, bid) : false;
     const [after] = await sql`
       update bids set
@@ -3181,14 +3241,41 @@ async function handleProcoreSync(request, sql) {
       }
     }
   }
-  if (companyPcIds.size) {
+  if (companyPcIds.size && !dry) {
     const vals = [];
     const params = [];
     let i = 1;
     for (const [cid, pc] of companyPcIds) { vals.push("($" + (i++) + "::uuid, $" + (i++) + "::bigint)"); params.push(cid, pc); }
     await sql.query("update companies c set procore_vendor_id = v.pc, updated_at = now() from (values " + vals.join(", ") + ") as v(cid, pc) where c.id = v.cid and c.procore_vendor_id is null", params);
   }
-  return json({ received: rows.length, attached, updated });
+  return finish();
+}
+
+// A bid created directly on the Procore Bid Board: given a CRM record so the pipeline is complete.
+async function importProcoreBid(sql, settings, row) {
+  const stage = String(row.status || "").toLowerCase();
+  if (!STAGES.includes(stage)) return `status "${row.status}" isn't one CRM knows`;
+  const boardId = String(row.id);
+  const rfqRef = `PROCORE-${boardId}`;
+  const dup = await sql`select id, procore_bid_board_id from bids where procore_bid_board_id = ${boardId} or rfq_ref = ${rfqRef}`;
+  if (dup.length) {
+    // Already in CRM under this Procore number but never tied to the board record: tie it, so its stage follows Procore.
+    if (!dup[0].procore_bid_board_id) { await sql`update bids set procore_bid_board_id = ${boardId}, updated_at = now() where id = ${dup[0].id}`; return "already in CRM; linked to the board record"; }
+    return "already in CRM";
+  }
+  let companyId = null;
+  if (row.customer_name) {
+    // Only ever LINKS to a company already in the directory; the estimator makes or links the real one.
+    const company = await findOrCreateCompany(sql, { name: row.customer_name, procore_vendor_id: row.customer_company_id || undefined, create: false });
+    companyId = company ? company.id : null;
+  }
+  const next = autoFollowUpDate(cadenceFor(settings, false), stage, null);
+  const [bid] = await sql`
+    insert into bids (rfq_ref, project_name, company_id, stage, source_status, source_archived, procore_bid_board_id, procore_project_id, estimated_value, created_at, next_action_date, procore_customer_name)
+    values (${rfqRef}, ${row.name || "(unnamed Procore bid)"}, ${companyId}, ${stage}, ${row.status || null}, false, ${boardId}, ${row.project_id || null}, ${row.total}, ${row.created_at || new Date().toISOString()}, ${next}, ${row.customer_name || null})
+    returning id`;
+  await sql`insert into bid_stage_history (bid_id, from_stage, to_stage, changed_by, note) values (${bid.id}, null, ${stage}, 'procore_sync', 'Imported from the Procore Bid Board (created there directly)')`;
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -3704,6 +3791,17 @@ SELF_MIGRATIONS.push({
   ],
 });
 SELF_MIGRATIONS.push({
+  // Bids not yet quoted have no follow-up features (Ben, 2026-12-15): clear the dates they were given.
+  id: "032_no_followup_dates_before_quote",
+  statements: [`update bids set next_action_date = null where stage in ('rfq', 'invitation', 'to_do') and next_action_date is not null`],
+});
+SELF_MIGRATIONS.push({
+  // The customer name an estimate carried on the Procore Bid Board when CRM could not tie it to a directory
+  // company, kept so the flag can say what to fix.
+  id: "031_bids_procore_customer_name",
+  statements: [`alter table bids add column if not exists procore_customer_name text`],
+});
+SELF_MIGRATIONS.push({
   // Deliveries from Procore's webhook, kept while we test whether it fires for Bid Board changes.
   id: "030_procore_webhook_events",
   statements: [
@@ -4101,6 +4199,88 @@ async function runStalenessSweep(env) {
 // Router
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// CRM's own Bid Board scan (Ben, 2026-12-15). See bidboard-sync.js for how pages are read.
+//   - Full read: every page. 5am, 6am, 7pm and 8pm Eastern, and whenever there is no page map yet.
+//   - Regular read: only pages that held an active bid last time, plus the end of the board where new
+//     bids appear. Every other hour 5am to 9pm Eastern.
+//   - Nothing runs overnight. Nothing runs at all until an admin switches it on.
+// State (kept in crm_kv "bidboard_sync"): enabled, import_new, the page map, backoff, last run, hourly count.
+// ---------------------------------------------------------------------------
+const BB_KEY = "bidboard_sync";
+const BB_CRON = "0 * * * *";
+const BB_FULL_HOURS_ET = [5, 6, 19, 20];
+const BB_HOURS_ET = [5, 21]; // first and last hour that run
+const BB_HOURLY_CALL_CAP = 450; // of Procore's 600 an hour, leaving room for everything else on this app
+
+const etHour = (d = new Date()) => Number(new Intl.DateTimeFormat("en-CA", { timeZone: "America/Toronto", hour: "numeric", hourCycle: "h23" }).format(d));
+
+async function bbState(sql) {
+  return (await kvGet(sql, BB_KEY)) || { enabled: false, import_new: false, pages: {}, last_full_at: null, backoff_until: null, last_run: null, hour: null };
+}
+
+export async function runBidBoardSync(env, sql, { mode = "auto", dry = false } = {}) {
+  const cfg = procoreConfigured(env);
+  if (!cfg.ok) return { ok: false, skipped: "not_configured", missing: cfg.missing };
+  const st = await bbState(sql);
+  const now = new Date();
+  if (st.backoff_until && new Date(st.backoff_until) > now) return { ok: false, skipped: "backoff", backoff_until: st.backoff_until };
+
+  const hourKey = now.toISOString().slice(0, 13);
+  const used = st.hour?.key === hourKey ? st.hour.calls : 0;
+  const hasMap = Object.keys(st.pages || {}).length > 0;
+  const full = mode === "full" || !hasMap || (mode === "auto" && BB_FULL_HOURS_ET.includes(etHour(now)));
+  const need = full ? 60 : Math.max(5, Object.values(st.pages).filter((p) => p.active > 0).length + 3);
+  if (used + need > BB_HOURLY_CALL_CAP) return { ok: false, skipped: "hourly_budget", used_this_hour: used };
+
+  const known = Object.keys(st.pages || {}).map(Number).sort((a, b) => a - b);
+  const maxPage = known.length ? known[known.length - 1] : 1;
+  const read = full
+    ? await readBoardPages(env, { tailFrom: 1, maxCalls: 100 })
+    : await readBoardPages(env, { pages: known.filter((p) => p < maxPage && st.pages[p].active > 0), tailFrom: maxPage, maxCalls: 80 });
+
+  // Only pages Procore actually answered for are used; a refused or failed page is never treated as data.
+  const rows = [];
+  const pages = full && read.ended && !read.stopped ? {} : { ...(st.pages || {}) };
+  let records = 0, active = 0;
+  for (const [p, recs] of read.byPage) {
+    if (!recs.length) { delete pages[p]; continue; }
+    const act = recs.filter(isActiveRecord).length;
+    pages[p] = { active: act, total: recs.length };
+    records += recs.length; active += act;
+    for (const rec of recs) rows.push(toRow(rec));
+  }
+  const rec = await reconcileBoardRows(sql, rows, { dry, importNew: Boolean(st.import_new) });
+
+  const last = {
+    at: now.toISOString(), mode: full ? "full" : "regular", dry, calls: read.calls, pages_read: read.byPage.size,
+    records, active_records: active, stopped: read.stopped, complete: Boolean(full ? read.ended && !read.stopped : !read.stopped),
+    reconcile: rec,
+  };
+  await kvSet(sql, BB_KEY, {
+    ...st, pages,
+    last_full_at: full && read.ended && !read.stopped ? now.toISOString() : st.last_full_at,
+    backoff_until: read.backoff_until || null,
+    last_run: last,
+    hour: { key: hourKey, calls: used + read.calls },
+  });
+  return { ok: !read.stopped, ...last, backoff_until: read.backoff_until || null };
+}
+
+async function bidBoardCron(env) {
+  try {
+    const sql = sqlFor(env);
+    await ensureSchema(sql);
+    const st = await bbState(sql);
+    if (!st.enabled) return;
+    const h = etHour();
+    if (h < BB_HOURS_ET[0] || h > BB_HOURS_ET[1]) return;
+    await runBidBoardSync(env, sql, { mode: "auto" });
+  } catch (e) {
+    console.log("bid board sync failed:", e.message);
+  }
+}
+
 export default {
   async fetch(request, env, ctx) {
     const res = await handleRequest(request, env);
@@ -4108,7 +4288,8 @@ export default {
     return res;
   },
 
-  async scheduled(_event, env, ctx) {
+  async scheduled(event, env, ctx) {
+    if (event.cron === BB_CRON) { ctx.waitUntil(bidBoardCron(env)); return; }
     ctx.waitUntil(runStalenessSweep(env));
     ctx.waitUntil((async () => { try { await nsSyncNightly(env, sqlFor(env)); } catch (e) { console.log("netsuite sync failed:", e.message); } })());
     ctx.waitUntil((async () => { try { await ensureSchema(sqlFor(env)); await refreshRegions(env, sqlFor(env)); } catch (e) { console.log("region refresh failed:", e.message); } })());
@@ -4421,6 +4602,35 @@ async function handleRequest(request, env) {
         if (!isCrmAdmin(auth.user)) return withRefresh(forbidden("Admin access required."));
         const events = await sql`select id, received_at, resource_name, event_type, resource_id, payload from procore_webhook_events order by id desc limit 30`;
         return withRefresh(json({ hook: await procoreWebhookStatus(env), events }));
+      }
+      if (url.pathname === "/admin/bidboard-sync" && request.method === "GET") {
+        if (!isCrmAdmin(auth.user)) return withRefresh(forbidden("Admin access required."));
+        const st = await bbState(sql);
+        const pageList = Object.entries(st.pages || {}).map(([p, v]) => ({ page: Number(p), ...v })).sort((a, b) => a.page - b.page);
+        const [un] = await sql`select count(*)::int as n, count(*) filter (where b.company_id is null)::int as no_company
+          from bids b left join companies c on c.id = b.company_id
+          where b.stage not in ('complete', 'lost', 'no_bid') and b.source_archived = false
+            and (c.id is null or (coalesce(c.netsuite_customer_id, '') = '' and c.procore_vendor_id is null))`;
+        return withRefresh(json({ open_bids_company_unlinked: un.n, of_which_no_company: un.no_company, enabled: st.enabled, import_new: st.import_new, last_full_at: st.last_full_at, backoff_until: st.backoff_until, hour: st.hour, last_run: st.last_run, pages: { total: pageList.length, with_active: pageList.filter((p) => p.active > 0).length, active_by_page: pageList.map((p) => p.active) } }));
+      }
+      if (url.pathname === "/admin/bidboard-sync/run" && request.method === "POST") {
+        if (!isCrmAdmin(auth.user)) return withRefresh(forbidden("Admin access required."));
+        const mode = url.searchParams.get("mode") === "full" ? "full" : "auto";
+        const dry = url.searchParams.get("dry") === "1";
+        return withRefresh(json(await runBidBoardSync(env, sql, { mode, dry })));
+      }
+      if (url.pathname === "/admin/bidboard-sync/settings" && request.method === "POST") {
+        if (!isCrmAdmin(auth.user)) return withRefresh(forbidden("Admin access required."));
+        const body = await parseBody(request);
+        const st = await bbState(sql);
+        if (typeof body.enabled === "boolean") st.enabled = body.enabled;
+        if (typeof body.import_new === "boolean") st.import_new = body.import_new;
+        await kvSet(sql, BB_KEY, st);
+        return withRefresh(json({ enabled: st.enabled, import_new: st.import_new }));
+      }
+      if (url.pathname === "/admin/procore-webhook/remove" && request.method === "POST") {
+        if (!isCrmAdmin(auth.user)) return withRefresh(forbidden("Admin access required."));
+        return withRefresh(json(await procoreWebhookRemove(env)));
       }
       if (url.pathname === "/admin/procore-webhook/setup" && request.method === "POST") {
         if (!isCrmAdmin(auth.user)) return withRefresh(forbidden("Admin access required."));

@@ -129,7 +129,10 @@ export async function procoreWebhookStatus(env) {
   const out = [];
   for (const h of asList(hooks.data)) {
     const trig = await hookCall(env, "GET", `/webhooks/hooks/${h.id}/triggers`);
-    out.push({ id: h.id, namespace: h.namespace, destination_url: h.destination_url, triggers: asList(trig.data).map((t) => `${t.resource_name} ${t.event_type}`) });
+    // What Procore says it tried to deliver and how our endpoint answered (tells "never fired" from "fired but refused").
+    const del = await hookCall(env, "GET", `/webhooks/hooks/${h.id}/deliveries`, { query: { per_page: 20 } });
+    const deliveries = asList(del.data).map((d) => ({ at: d.started_at, status: d.response_status, outcome: d.outcome, error: d.response_error || null, resource: d.event?.resource_name, event_type: d.event?.event_type }));
+    out.push({ id: h.id, namespace: h.namespace, destination_url: h.destination_url, triggers: asList(trig.data).map((t) => `${t.resource_name} ${t.event_type}`), deliveries_http: del.status, deliveries });
   }
   return { ok: true, hooks: out };
 }
@@ -160,4 +163,20 @@ export async function procoreWebhookSetup(env) {
   });
   if (!trig.ok) return { ok: false, stage: "create_trigger", hook_id: id, http_status: trig.status, detail: JSON.stringify(trig.data).slice(0, 300) };
   return { ok: true, hook_id: id, trigger: "Bids UPDATE" };
+}
+
+// Removes the test hook (Ben, 2026-12-15: the "Bids" webhook never fired for a Bid Board status change).
+// Only ever touches a hook found under CRM's own namespace; anything else is left alone.
+export async function procoreWebhookRemove(env) {
+  const cfg = procoreConfigured(env);
+  if (!cfg.ok) return { ok: false, detail: `Not set yet: ${cfg.missing.join(", ")}` };
+  const mine = await hookCall(env, "GET", "/webhooks/hooks", { query: { namespace: HOOK_NAMESPACE } });
+  if (!mine.ok) return { ok: false, stage: "list", http_status: mine.status };
+  const removed = [];
+  for (const h of asList(mine.data)) {
+    if (h.namespace !== HOOK_NAMESPACE || Number(h.id) === LEDGER_HOOK_ID) continue;
+    const del = await hookCall(env, "DELETE", `/webhooks/hooks/${h.id}`);
+    removed.push({ id: h.id, ok: del.ok, http_status: del.status });
+  }
+  return { ok: removed.every((r) => r.ok), removed };
 }

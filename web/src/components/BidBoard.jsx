@@ -142,6 +142,11 @@ export default function BidBoard({ user, access, assignableUsers = [], onNotific
                       {bid.project_name}
                     </div>
                     <div className="pipeline-card-company">{bid.company_name || "—"}</div>
+                    {bid.company_unlinked && (
+                      <div style={{ fontSize: 10, color: "var(--yellow)", marginBottom: 4 }} title="This bid's company isn't tied to a company in the directory (no NetSuite or Procore number)">
+                        ⚠ Company not linked
+                      </div>
+                    )}
                     {bid.source_archived && (
                       <div style={{ fontSize: 10, color: "var(--yellow)", marginBottom: 4 }} title="Archived in Procore but still open here — needs a manual close-out">
                         🗄 Archived in Procore, still open here

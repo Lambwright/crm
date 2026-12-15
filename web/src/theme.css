@@ -319,3 +319,8 @@ input[type="date"]::-webkit-calendar-picker-indicator { filter: invert(0.7); }
   background: rgba(209,169,63,0.08); border: 1px solid rgba(209,169,63,0.3);
   border-radius: var(--radius-sm); padding: 8px 12px; margin-bottom: 8px; font-size: 12px;
 }
+
+/* The pop-out's tab bar stays at the very top while the body scrolls. */
+.modal-tabs { position: sticky; top: -24px; z-index: 5; margin: -24px -24px 14px; padding: 14px 24px 10px; background: var(--bg-card); border-bottom: 1px solid var(--border-color); align-items: center; }
+/* The bid's stage, shown as its value; a drop-down when the person may move it. */
+.stage-select { font-size: 15px; font-weight: 600; color: var(--accent); background: rgba(var(--accent-rgb), 0.1); border: 1px solid var(--accent); border-radius: var(--radius-sm); padding: 4px 10px; cursor: pointer; }

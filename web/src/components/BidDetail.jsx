@@ -25,8 +25,8 @@ export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, 
       : { direction: "outbound", subject: "", to_addresses: "", body: "" }
   );
   const [expandedEmailId, setExpandedEmailId] = useState(null);
-  // Which tab of the pop-out is showing: the follow-up itself, a call or other contact, the SCOUT record, or the stage.
-  const [tab, setTab] = useState(initialToStage ? "stage" : "followup");
+  // Which tab of the pop-out is showing: the follow-up itself, a call or other contact, the SCOUT record, or the details.
+  const [tab, setTab] = useState("followup");
   const [other, setOther] = useState({ contact_type: "call", direction: "outbound", spoke_with: "", body: "", next_date: "" });
   // "Is this client answering you?" after the 4th unanswered contact
   const [chasePrompt, setChasePrompt] = useState(null);
@@ -120,7 +120,9 @@ export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, 
       const who = assignableUsers.find((u) => u.username === currentValue);
       return <span>{currentValue ? who?.displayName || currentValue : "— unassigned —"}</span>;
     }
-    const pool = only ? assignableUsers.filter(only) : assignableUsers;
+    let pool = only ? assignableUsers.filter(only) : assignableUsers;
+    // While the quote is fresh (Submitted, 30 days) only estimators own a bid's follow-ups (the server enforces it too).
+    if (field === "owner_username" && data.bid.stage === "estimating") pool = pool.filter((u) => !u.level || u.level === "admin" || u.level === "estimator");
     if (!assignableUsers.length) {
       return (
         <input
@@ -287,12 +289,28 @@ export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, 
     }
   }
 
+  const closed = ["complete", "lost", "no_bid"].includes(bid.stage);
+  // Before a quote has gone out there is nothing to follow up: no Follow up or Log a call tabs (Ben, 2026-12-15).
+  const quoted = !["rfq", "invitation", "to_do"].includes(bid.stage);
+  const TABS = quoted
+    ? [["followup", "Follow up"], ["call", "Log a call / other"], ["scout", "SCOUT"], ["details", "Details"]]
+    : [["scout", "SCOUT"], ["details", "Details"]];
+  const shownTab = TABS.some(([k]) => k === tab) ? tab : TABS[0][0];
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal" style={{ width: 640 }} onClick={(e) => e.stopPropagation()}>
+      <div className="modal" style={{ width: "min(960px, 94vw)", maxHeight: "92vh" }} onClick={(e) => e.stopPropagation()}>
+        <div className="tabs modal-tabs">
+          {TABS.map(([k, label]) => (
+            <button key={k} className={"tab" + (shownTab === k ? " active" : "")} onClick={() => setTab(k)}>
+              {label}{k === "followup" ? <span className="tab-count">({emails.length})</span> : null}
+            </button>
+          ))}
+          <button className="btn btn-ghost btn-sm" style={{ marginLeft: "auto" }} onClick={onClose}>✕ Close</button>
+        </div>
+
         <div className="card-title">{bid.rfq_ref}</div>
         <h2 style={{ marginBottom: 4 }}>{bid.project_name}</h2>
-        <div className="row-secondary" style={{ marginBottom: 16, display: "flex", alignItems: "center", gap: 10 }}>
+        <div className="row-secondary" style={{ marginBottom: 10, display: "flex", alignItems: "center", gap: 10 }}>
           {bid.company_name || "—"}
           {bid.procore_bid_board_id && (
             <a
@@ -305,28 +323,73 @@ export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, 
             </a>
           )}
         </div>
-
-        <div className="kv-grid" style={{ marginBottom: 16 }}>
-          <div className="kv"><span className="kv-label">Stage</span><span className="kv-value">{STAGE_LABELS[bid.stage]}</span></div>
-          <div className="kv"><span className="kv-label">SCOUT Tier</span><span className="kv-value">{bid.scout_tier || "—"}{bid.hot_lead_applied ? " (hot-lead bump)" : ""}</span></div>
-          <div className="kv"><span className="kv-label">Owner</span><span className="kv-value">{assignSelect("owner_username", bid.owner_username)}</span></div>
-          <div className="kv"><span className="kv-label">Estimator</span><span className="kv-value">{assignSelect("estimator_username", bid.estimator_username, (u) => u.jobRole === "estimator")}</span></div>
-          <div className="kv"><span className="kv-label">Bid Due</span><span className="kv-value">{bid.bid_due_date || "—"}</span></div>
-          <div className="kv">
-            <span className="kv-label">Follow-up date</span>
-            <span className="kv-value">
-              {bid.next_action_date ? String(bid.next_action_date).slice(0, 10) : "not set"}
-              {!["complete", "lost", "no_bid"].includes(bid.stage) && (
-                <button className="btn btn-ghost btn-sm" style={{ marginLeft: 8 }} onClick={() => setDateOpen((o) => !o)}>{dateOpen ? "Cancel" : "Change"}</button>
-              )}
+        {bid.company_unlinked && (
+          <div className="notification-banner" style={{ marginBottom: 12 }}>
+            <span>
+              ⚠ {bid.company_name
+                ? <>The company on this bid, <strong>{bid.company_name}</strong>, isn't tied to the directory (no NetSuite or Procore number).</>
+                : <>This bid has no company in the directory{bid.procore_customer_name ? <>; the Procore estimate says <strong>{bid.procore_customer_name}</strong></> : ""}.</>}
+              {" "}It needs to be the real company, created or linked properly, so HANDOFF and the reports can rely on it.
             </span>
           </div>
-          {!bid.stage || ["complete", "lost", "no_bid"].includes(bid.stage) ? null : (
-            <div className="kv"><span className="kv-label">Priority bid</span><span className="kv-value"><label style={{ display: "flex", gap: 6, alignItems: "center" }}><input type="checkbox" checked={Boolean(bid.priority_bid)} disabled={busy} onChange={togglePriority} /> flag by hand</label></span></div>
+        )}
+        <div style={{ marginBottom: 14 }}>
+          {canMove ? (
+            <select
+              className="stage-select"
+              value={bid.stage}
+              title="Click to move this bid to another stage"
+              onChange={(e) => { setToStage(e.target.value === bid.stage ? "" : e.target.value); setStageFields({}); setStageError(null); }}
+            >
+              {STAGE_ORDER.map((s) => <option key={s} value={s}>{STAGE_LABELS[s]}</option>)}
+            </select>
+          ) : (
+            <span className="stage-select" style={{ cursor: "default" }}>{STAGE_LABELS[bid.stage]}</span>
           )}
-          <div className="kv"><span className="kv-label">Next Action</span><span className="kv-value">{bid.next_action ? `${bid.next_action} (${bid.next_action_date || "no date"})` : "—"}</span></div>
         </div>
+        {canMove && toStage && toStage !== bid.stage && (
+          <div className="card" style={{ marginBottom: 12 }}>
+            <div className="card-title">Move to {STAGE_LABELS[toStage]}?</div>
+            {requirements.length > 0 && (
+              <div className="field-row" style={{ marginBottom: 8 }}>
+                {requirements.map(([field, label, type]) => (
+                  <div className="field" key={field}>
+                    <label>{label}</label>
+                    <input
+                      type={type === "number" ? "number" : type === "date" ? "date" : "text"}
+                      value={stageFields[field] ?? bid[field] ?? ""}
+                      onChange={(e) => setStageFields((f) => ({ ...f, [field]: e.target.value }))}
+                    />
+                  </div>
+                ))}
+              </div>
+            )}
+            <div style={{ display: "flex", gap: 8 }}>
+              <button className="btn btn-accent btn-sm" onClick={handleMoveStage} disabled={busy}>Move to {STAGE_LABELS[toStage]}</button>
+              <button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => { setToStage(""); setStageFields({}); setStageError(null); }}>Cancel</button>
+            </div>
+          </div>
+        )}
+        {stageError && <div className="login-error" style={{ marginBottom: 8 }}>{stageError}</div>}
+        {!quoted && <div className="field-help" style={{ marginBottom: 12 }}>Nothing to follow up yet: this bid hasn't been quoted. Follow-ups start once the quote is out.</div>}
 
+        {shownTab === "followup" && (<>
+        <div className="card" style={{ marginBottom: 14 }}>
+          <div className="kv-grid">
+            <div className="kv"><span className="kv-label">Owner</span><span className="kv-value">{assignSelect("owner_username", bid.owner_username)}</span></div>
+            <div className="kv">
+              <span className="kv-label">Follow-up date</span>
+              <span className="kv-value">
+                {bid.next_action_date ? String(bid.next_action_date).slice(0, 10) : "not set"}
+                {!closed && (
+                  <button className="btn btn-ghost btn-sm" style={{ marginLeft: 8 }} onClick={() => setDateOpen((o) => !o)}>{dateOpen ? "Cancel" : "Change"}</button>
+                )}
+              </span>
+            </div>
+            {!closed && (
+              <div className="kv"><span className="kv-label">Priority bid</span><span className="kv-value"><label style={{ display: "flex", gap: 6, alignItems: "center" }}><input type="checkbox" checked={Boolean(bid.priority_bid)} disabled={busy} onChange={togglePriority} /> flag by hand</label></span></div>
+            )}
+          </div>
         {dateOpen && (
           <div className="card" style={{ marginBottom: 12 }}>
             <div className="card-title">Move the follow-up date</div>
@@ -359,35 +422,7 @@ export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, 
             )}
           </div>
         ))}
-        {(data.followup_events || []).length > 0 && (
-          <div className="field-help" style={{ marginBottom: 10 }}>
-            {data.followup_events.slice(0, 4).map((ev) => (
-              <div key={ev.id}>
-                {new Date(ev.created_at).toLocaleDateString()} · {ev.by_username}:{" "}
-                {ev.kind === "assign"
-                  ? `${ev.to_user ? "owner set to " + ev.to_user : "owner cleared"}${ev.from_user ? " (was " + ev.from_user + ")" : ""}${ev.reason ? " — " + ev.reason : ""}`
-                  : ev.kind === "slowdown"
-                    ? `reminders slowed, next follow-up ${String(ev.to_date).slice(0, 10)}`
-                    : ev.kind === "help"
-                      ? `asked ${ev.to_user} to try this client${ev.reason ? ": " + ev.reason : ""}`
-                      : ev.kind === "priority"
-                        ? ev.reason
-                        : `follow-up date moved to ${String(ev.to_date).slice(0, 10)}: ${ev.reason}`}
-              </div>
-            ))}
-          </div>
-        )}
-
-        <div className="tabs" style={{ marginBottom: 12 }}>
-          {[["followup", "Follow up"], ["call", "Log a call / other"], ["scout", "SCOUT"], ["stage", "Stage"]].map(([k, label]) => (
-            <button key={k} className={"tab" + (tab === k ? " active" : "")} onClick={() => setTab(k)}>
-              {label}{k === "followup" ? <span className="tab-count">({emails.length})</span> : null}
-            </button>
-          ))}
         </div>
-        {stageError && <div className="login-error" style={{ marginBottom: 8 }}>{stageError}</div>}
-
-        {tab === "followup" && (<>
         <div className="field-row" style={{ marginBottom: 6 }}>
           <div className="field">
             <label>Direction</label>
@@ -419,7 +454,7 @@ export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, 
         </div>
         <div className="field" style={{ marginBottom: 10 }}>
           <label>Body</label>
-          <textarea rows={3} value={emailDraft.body} onChange={(e) => setEmailDraft((d) => ({ ...d, body: e.target.value }))} />
+          <textarea rows={10} value={emailDraft.body} onChange={(e) => setEmailDraft((d) => ({ ...d, body: e.target.value }))} />
         </div>
         <div style={{ display: "flex", gap: 8, marginBottom: 16 }}>
           <button className="btn btn-accent btn-sm" onClick={handleComposeAndLog} disabled={busy}>✉ Open in mail app &amp; log</button>
@@ -469,7 +504,7 @@ export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, 
         {emails.length > 3 && <div className="field-help" style={{ marginTop: -6, marginBottom: 10 }}>Scroll above to see all {emails.length}.</div>}
         </>)}
 
-        {tab === "call" && (<>
+        {shownTab === "call" && (<>
 
         <div className="field-help" style={{ marginBottom: 8 }}>For when you spoke with someone another way. It restarts the follow-up clock like an email does.</div>
         <div className="card">
@@ -516,11 +551,30 @@ export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, 
         </div>
         </>)}
 
-        {tab === "scout" && (<>
+        {shownTab === "scout" && (<>
+        <div className="kv" style={{ marginBottom: 12 }}><span className="kv-label">SCOUT tier</span><span className="kv-value">{bid.scout_tier || "—"}{bid.hot_lead_applied ? " (hot-lead bump)" : ""}</span></div>
           {data.scout_latest ? <ScoutRecord run={data.scout_latest} count={data.scout_run_count} open /> : <div className="empty-state">SCOUT has no record for this bid.</div>}
         </>)}
 
-        {tab === "stage" && (<>
+        {shownTab === "details" && (<>
+        {(data.followup_events || []).length > 0 && (
+          <div className="field-help" style={{ marginBottom: 10 }}>
+            {data.followup_events.slice(0, 4).map((ev) => (
+              <div key={ev.id}>
+                {new Date(ev.created_at).toLocaleDateString()} · {ev.by_username}:{" "}
+                {ev.kind === "assign"
+                  ? `${ev.to_user ? "owner set to " + ev.to_user : "owner cleared"}${ev.from_user ? " (was " + ev.from_user + ")" : ""}${ev.reason ? " — " + ev.reason : ""}`
+                  : ev.kind === "slowdown"
+                    ? `reminders slowed, next follow-up ${String(ev.to_date).slice(0, 10)}`
+                    : ev.kind === "help"
+                      ? `asked ${ev.to_user} to try this client${ev.reason ? ": " + ev.reason : ""}`
+                      : ev.kind === "priority"
+                        ? ev.reason
+                        : `follow-up date moved to ${String(ev.to_date).slice(0, 10)}: ${ev.reason}`}
+              </div>
+            ))}
+          </div>
+        )}
         {bid.stage === "complete" && (
           <div className="card" style={{ background: "var(--bg-page)", marginBottom: 16 }}>
             <div className="card-title">Handoff status</div>
@@ -552,43 +606,6 @@ export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, 
               )}
             </div>
           </div>
-        )}
-        {canMove ? (
-        <>
-        <div className="card-title">Move stage</div>
-        <div className="field-row" style={{ marginBottom: 8 }}>
-          <div className="field">
-            <label>To stage</label>
-            <select value={toStage} onChange={(e) => { setToStage(e.target.value); setStageFields({}); setStageError(null); }}>
-              <option value="">— select —</option>
-              {STAGE_ORDER.filter((s) => s !== bid.stage).map((s) => (
-                <option key={s} value={s}>{STAGE_LABELS[s]}</option>
-              ))}
-            </select>
-          </div>
-        </div>
-        {requirements.length > 0 && (
-          <div className="field-row" style={{ marginBottom: 8 }}>
-            {requirements.map(([field, label, type]) => (
-              <div className="field" key={field}>
-                <label>{label}</label>
-                <input
-                  type={type === "number" ? "number" : type === "date" ? "date" : "text"}
-                  value={stageFields[field] ?? bid[field] ?? ""}
-                  onChange={(e) => setStageFields((f) => ({ ...f, [field]: e.target.value }))}
-                />
-              </div>
-            ))}
-          </div>
-        )}
-        </>
-        ) : (
-          <div className="field-help" style={{ marginBottom: 12 }}>Only estimators and admins can move a bid between stages.</div>
-        )}
-        {canMove && toStage && (
-          <button className="btn btn-accent btn-sm" onClick={handleMoveStage} disabled={busy} style={{ marginBottom: 16 }}>
-            Move to {STAGE_LABELS[toStage]}
-          </button>
         )}
         <div className="card-title">Stage history</div>
         <div className="row-list" style={{ maxHeight: 120, overflowY: "auto", marginBottom: 16 }}>

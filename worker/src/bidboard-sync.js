@@ -1,0 +1,83 @@
+// Reading the Procore Bid Board with CRM's own app, cheaply (Ben, 2026-12-15).
+//
+// What Procore gives us: one list endpoint, ~83 bids a page in a stable oldest-first order (page 1 was
+// 82 archived out of 83), no filter and no sort, and one-bid-by-id reads. A full read is therefore ~54
+// calls. So the regular read only fetches pages that hold at least one ACTIVE bid (not archived, not
+// Awarded or Lost) plus the tail where new bids appear, and a nightly full read refreshes the page map
+// and catches anything that landed on a closed page without going through CRM.
+//
+// Rate rules (see PROCORE-RATE-LIMITS.md): 25 requests in a short window, 600 an hour. A refused call
+// (429) is never treated as data: the run stops, remembers when it may try again, and writes nothing
+// for the pages it did not get.
+import { procoreGet, BID_BOARD_PATH, procoreConfigured } from "./procore.js";
+
+export const CLOSED_STATUSES = new Set(["COMPLETE", "LOST"]);
+export const MAX_PAGES = 120;
+
+export const isActiveRecord = (rec) => !rec.archived && !CLOSED_STATUSES.has(String(rec.status || "").toUpperCase());
+
+// A Bid Board record in the shape CRM's reconcile code takes (the same one HANDOFF's push used).
+export function toRow(rec) {
+  const total = Number(rec?.stats?.total);
+  return {
+    id: String(rec.id),
+    status: rec.status || null,
+    archived: Boolean(rec.archived),
+    name: rec.name || null,
+    customer_name: rec.customer_company?.name || null,
+    customer_company_id: rec.customer_company?.id ? String(rec.customer_company.id) : null,
+    project_id: rec.project_id ? String(rec.project_id) : null,
+    total: Number.isFinite(total) && total > 0 ? total : null,
+    due_date: rec.due_date || null,
+  };
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Reads the wanted pages one at a time. `pages` is a list of page numbers; with `tailFrom` it carries on
+// from that page until an empty one. Returns the rows by page, calls used, and why it stopped.
+export async function readBoardPages(env, { pages = [], tailFrom = null, maxCalls = 90 }) {
+  const out = { byPage: new Map(), calls: 0, stopped: null, backoff_until: null, ended: false };
+  const queue = [...pages];
+  let tail = tailFrom;
+  while (out.calls < maxCalls) {
+    let page;
+    if (queue.length) page = queue.shift();
+    else if (tail != null && tail <= MAX_PAGES) page = tail++;
+    else { out.ended = tail == null; break; }
+
+    const r = await procoreGet(env, BID_BOARD_PATH(env), { version: "v2.0", query: { per_page: 100, page } });
+    out.calls++;
+    if (r.status === 429) {
+      const reset = Number(r.rate.reset);
+      out.stopped = "rate_limited";
+      out.backoff_until = reset ? new Date(reset * 1000 + 5000).toISOString() : new Date(Date.now() + 15 * 60000).toISOString();
+      break;
+    }
+    if (!r.ok) { out.stopped = `http_${r.status}`; break; }
+    const rows = Array.isArray(r.data?.data) ? r.data.data : Array.isArray(r.data) ? r.data : [];
+    if (!rows.length) { out.byPage.set(page, []); if (tail != null && page >= tail - 1) { out.ended = true; break; } continue; }
+    out.byPage.set(page, rows);
+
+    // Stay inside the short (25) window: wait for its reset when nearly out, never more than 30 s.
+    const remaining = r.rate.remaining == null ? null : Number(r.rate.remaining);
+    const reset = Number(r.rate.reset);
+    if (remaining != null && remaining <= 1 && reset) {
+      const wait = reset * 1000 - Date.now() + 1000;
+      if (wait > 30000) { out.stopped = "short_window_far"; out.backoff_until = new Date(reset * 1000 + 1000).toISOString(); break; }
+      if (wait > 0) await sleep(wait);
+    }
+  }
+  return out;
+}
+
+// One bid by id (opening a bid in CRM): 1 call.
+export async function readOneBid(env, id) {
+  const r = await procoreGet(env, `${BID_BOARD_PATH(env)}/${encodeURIComponent(id)}`, { version: "v2.0" });
+  if (r.status === 429) return { ok: false, stopped: "rate_limited", backoff_until: r.rate.reset ? new Date(Number(r.rate.reset) * 1000 + 5000).toISOString() : null };
+  if (!r.ok) return { ok: false, stopped: `http_${r.status}` };
+  const rec = r.data?.data || r.data;
+  return rec && rec.id ? { ok: true, rec } : { ok: false, stopped: "empty" };
+}
+
+export { procoreConfigured };
