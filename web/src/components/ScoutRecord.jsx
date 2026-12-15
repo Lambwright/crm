@@ -13,13 +13,13 @@ function Block({ title, children }) {
   );
 }
 
-export default function ScoutRecord({ run, count }) {
+export default function ScoutRecord({ run, count, open }) {
   if (!run) return null;
   const dq = Array.isArray(run.disqualifiers) ? run.disqualifiers : [];
   const labels = run.scoring_labels && typeof run.scoring_labels === "object" ? Object.entries(run.scoring_labels).filter(([, v]) => v) : [];
   const sections = run.section_scores && typeof run.section_scores === "object" ? Object.entries(run.section_scores) : [];
   return (
-    <details className="card" style={{ background: "var(--bg-page)", marginBottom: 16 }}>
+    <details open={open} className="card" style={{ background: "var(--bg-page)", marginBottom: 16 }}>
       <summary style={{ cursor: "pointer", fontSize: 13, fontWeight: 600 }}>
         SCOUT record{" "}
         <span className="row-secondary" style={{ fontWeight: 400 }}>

@@ -25,8 +25,8 @@ export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, 
       : { direction: "outbound", subject: "", to_addresses: "", body: "" }
   );
   const [expandedEmailId, setExpandedEmailId] = useState(null);
-  // "Other contact" (call, in person, text...) stays folded away until asked for, to keep the screen clean.
-  const [otherOpen, setOtherOpen] = useState(false);
+  // Which tab of the pop-out is showing: the follow-up itself, a call or other contact, the SCOUT record, or the stage.
+  const [tab, setTab] = useState(initialToStage ? "stage" : "followup");
   const [other, setOther] = useState({ contact_type: "call", direction: "outbound", spoke_with: "", body: "", next_date: "" });
   // "Is this client answering you?" after the 4th unanswered contact
   const [chasePrompt, setChasePrompt] = useState(null);
@@ -193,10 +193,28 @@ export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, 
     try {
       const res = await api.logEmail(id, { ...other, next_date: other.next_date || undefined, from_address: other.direction === "outbound" ? user.username : undefined, sent_at: new Date().toISOString() });
       setOther({ contact_type: "call", direction: "outbound", spoke_with: "", body: "", next_date: "" });
-      setOtherOpen(false);
+      setTab("followup");
       afterLog(res);
     } catch (e) {
       setStageError(e.data?.detail || e.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // Takes an outgoing follow-up off the log (e.g. the mail app was opened but the email never sent).
+  async function handleDeleteContact(e) {
+    const what = (e.contact_type || "email") === "email" ? "this email" : "this " + (CONTACT_LABEL[e.contact_type] || "contact").toLowerCase();
+    if (!window.confirm("Delete " + what + "? It comes off the contact log and no longer counts as a follow-up. If it was the latest one, the follow-up date goes back to what it would be without it.")) return;
+    setBusy(true);
+    setStageError(null);
+    try {
+      await api.deleteEmail(id, e.id);
+      setExpandedEmailId(null);
+      load();
+      onChanged?.();
+    } catch (err) {
+      setStageError(err.data?.detail || err.data?.error || err.message);
     } finally {
       setBusy(false);
     }
@@ -360,114 +378,16 @@ export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, 
           </div>
         )}
 
-        <ScoutRecord run={data.scout_latest} count={data.scout_run_count} />
-
-        {bid.stage === "complete" && (
-          <div className="card" style={{ background: "var(--bg-page)", marginBottom: 16 }}>
-            <div className="card-title">Handoff status</div>
-            <div className="field-help" style={{ marginBottom: 8 }}>
-              Not a pipeline stage — Procore's own Bid Board has no "handoff pending" concept, so
-              this tracks it separately on Awarded bids instead.
-            </div>
-            <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
-              <select
-                value={bid.handoff_status || "pending"}
-                disabled={!(can?.handoff_status ?? true)}
-                onChange={async (e) => { await api.patchBid(id, { handoff_status: e.target.value }); load(); onChanged?.(); }}
-              >
-                {Object.entries(HANDOFF_STATUS_LABELS).map(([k, label]) => (
-                  <option key={k} value={k}>{label}</option>
-                ))}
-              </select>
-              {bid.procore_bid_board_id ? (
-                <a
-                  className="btn btn-accent btn-sm"
-                  href={`https://lambwright.github.io/handoff/#/bids?open=${encodeURIComponent(bid.procore_bid_board_id)}`}
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  Start Handoff →
-                </a>
-              ) : (
-                <span className="field-help">No Procore Bid Board ID on this bid — can't deep-link into HANDOFF.</span>
-              )}
-            </div>
-          </div>
-        )}
-
-        {canMove ? (
-        <>
-        <div className="card-title">Move stage</div>
-        <div className="field-row" style={{ marginBottom: 8 }}>
-          <div className="field">
-            <label>To stage</label>
-            <select value={toStage} onChange={(e) => { setToStage(e.target.value); setStageFields({}); setStageError(null); }}>
-              <option value="">— select —</option>
-              {STAGE_ORDER.filter((s) => s !== bid.stage).map((s) => (
-                <option key={s} value={s}>{STAGE_LABELS[s]}</option>
-              ))}
-            </select>
-          </div>
+        <div className="tabs" style={{ marginBottom: 12 }}>
+          {[["followup", "Follow up"], ["call", "Log a call / other"], ["scout", "SCOUT"], ["stage", "Stage"]].map(([k, label]) => (
+            <button key={k} className={"tab" + (tab === k ? " active" : "")} onClick={() => setTab(k)}>
+              {label}{k === "followup" ? <span className="tab-count">({emails.length})</span> : null}
+            </button>
+          ))}
         </div>
-        {requirements.length > 0 && (
-          <div className="field-row" style={{ marginBottom: 8 }}>
-            {requirements.map(([field, label, type]) => (
-              <div className="field" key={field}>
-                <label>{label}</label>
-                <input
-                  type={type === "number" ? "number" : type === "date" ? "date" : "text"}
-                  value={stageFields[field] ?? bid[field] ?? ""}
-                  onChange={(e) => setStageFields((f) => ({ ...f, [field]: e.target.value }))}
-                />
-              </div>
-            ))}
-          </div>
-        )}
-        </>
-        ) : (
-          <div className="field-help" style={{ marginBottom: 12 }}>Only estimators and admins can move a bid between stages.</div>
-        )}
         {stageError && <div className="login-error" style={{ marginBottom: 8 }}>{stageError}</div>}
-        {canMove && toStage && (
-          <button className="btn btn-accent btn-sm" onClick={handleMoveStage} disabled={busy} style={{ marginBottom: 16 }}>
-            Move to {STAGE_LABELS[toStage]}
-          </button>
-        )}
 
-        <div className="card-title">Contact log ({emails.length})</div>
-        <div className="row-list" style={{ marginBottom: 10, maxHeight: 260, overflowY: "auto", border: emails.length > 3 ? "1px solid var(--border-color)" : "none", borderRadius: "var(--radius-sm)", padding: emails.length > 3 ? 4 : 0 }}>
-          {emails.map((e) => {
-            const expanded = expandedEmailId === e.id;
-            return (
-              <div
-                className="card"
-                key={e.id}
-                style={{ padding: 10, marginBottom: 0, cursor: "pointer" }}
-                onClick={() => setExpandedEmailId(expanded ? null : e.id)}
-              >
-                <div style={{ fontSize: 11, color: "var(--text-tertiary)" }}>
-                  {(e.contact_type || "email") === "email"
-                    ? (e.direction === "outbound" ? "→ sent" : "← received")
-                    : `${CONTACT_ICON[e.contact_type] || "•"} ${CONTACT_LABEL[e.contact_type] || e.contact_type} · ${e.direction === "outbound" ? "we reached out" : "they contacted us"}`} · {new Date(e.sent_at).toLocaleString()}
-                  {e.logged_by ? ` · by ${e.logged_by}` : ""}
-                  <span style={{ float: "right" }}>{expanded ? "▲ collapse" : "▼ view"}</span>
-                </div>
-                <div style={{ fontWeight: 600, fontSize: 13 }}>{e.subject || "(no subject)"}</div>
-                {expanded && (
-                  <div style={{ marginTop: 8, paddingTop: 8, borderTop: "1px solid var(--border-color)" }} onClick={(ev) => ev.stopPropagation()}>
-                    {e.spoke_with && <div style={{ fontSize: 11, color: "var(--text-secondary)", marginBottom: 4 }}>Spoke with: {e.spoke_with}</div>}
-                    {e.to_addresses && <div style={{ fontSize: 11, color: "var(--text-secondary)", marginBottom: 4 }}>To: {e.to_addresses}</div>}
-                    {e.from_address && <div style={{ fontSize: 11, color: "var(--text-secondary)", marginBottom: 4 }}>From: {e.from_address}</div>}
-                    {e.cc_addresses && <div style={{ fontSize: 11, color: "var(--text-secondary)", marginBottom: 4 }}>Cc: {e.cc_addresses}</div>}
-                    <div style={{ fontSize: 13, whiteSpace: "pre-wrap", marginTop: 6 }}>{e.body || ((e.contact_type || "email") === "email" ? "(no body logged)" : "(no note)")}</div>
-                  </div>
-                )}
-              </div>
-            );
-          })}
-          {emails.length === 0 && <div className="empty-state">No contact logged yet.</div>}
-        </div>
-        {emails.length > 3 && <div className="field-help" style={{ marginTop: -6, marginBottom: 10 }}>Scroll above to see all {emails.length}.</div>}
+        {tab === "followup" && (<>
         <div className="field-row" style={{ marginBottom: 6 }}>
           <div className="field">
             <label>Direction</label>
@@ -508,54 +428,177 @@ export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, 
         <div className="field-help" style={{ marginTop: -10, marginBottom: 16 }}>
           Logs immediately, before you actually send — can't verify send from here (a mailto: link has no way to know).
         </div>
-        <div style={{ marginBottom: 16 }}>
-          <button className="btn btn-ghost btn-sm" onClick={() => setOtherOpen((o) => !o)}>{otherOpen ? "− Other contact" : "+ Other contact (call, in person, text…)"}</button>
-          {otherOpen && (
-            <div className="card" style={{ marginTop: 8 }}>
-              <div className="field-help" style={{ marginBottom: 8 }}>For when you spoke with someone another way. It restarts the follow-up clock like an email does.</div>
-              <div className="field-row" style={{ flexWrap: "wrap", gap: 10, marginBottom: 6 }}>
-                <div className="field">
-                  <label>How</label>
-                  <select value={other.contact_type} onChange={(e) => setOther((o) => ({ ...o, contact_type: e.target.value }))}>
-                    <option value="call">Phone call</option>
-                    <option value="meeting">In-person conversation</option>
-                    <option value="text">Text / chat message</option>
-                    <option value="other">Other</option>
-                  </select>
+        <div className="card-title">Contact log ({emails.length})</div>
+        <div className="row-list" style={{ marginBottom: 10, maxHeight: 260, overflowY: "auto", border: emails.length > 3 ? "1px solid var(--border-color)" : "none", borderRadius: "var(--radius-sm)", padding: emails.length > 3 ? 4 : 0 }}>
+          {emails.map((e) => {
+            const expanded = expandedEmailId === e.id;
+            return (
+              <div
+                className="card"
+                key={e.id}
+                style={{ padding: 10, marginBottom: 0, cursor: "pointer" }}
+                onClick={() => setExpandedEmailId(expanded ? null : e.id)}
+              >
+                <div style={{ fontSize: 11, color: "var(--text-tertiary)" }}>
+                  {(e.contact_type || "email") === "email"
+                    ? (e.direction === "outbound" ? "→ sent" : "← received")
+                    : `${CONTACT_ICON[e.contact_type] || "•"} ${CONTACT_LABEL[e.contact_type] || e.contact_type} · ${e.direction === "outbound" ? "we reached out" : "they contacted us"}`} · {new Date(e.sent_at).toLocaleString()}
+                  {e.logged_by ? ` · by ${e.logged_by}` : ""}
+                  <span style={{ float: "right" }}>{expanded ? "▲ collapse" : "▼ view"}</span>
                 </div>
-                <div className="field">
-                  <label>Who started it</label>
-                  <select value={other.direction} onChange={(e) => setOther((o) => ({ ...o, direction: e.target.value }))}>
-                    <option value="outbound">I reached out</option>
-                    <option value="inbound">They contacted me</option>
-                  </select>
-                </div>
-                <div className="field" style={{ flex: 1, minWidth: 180 }}>
-                  <label>Spoke with</label>
-                  <input value={other.spoke_with} onChange={(e) => setOther((o) => ({ ...o, spoke_with: e.target.value }))} placeholder="Name of the person" />
-                  {directory.length > 0 && (
-                    <select value="" onChange={(e) => e.target.value && setOther((o) => ({ ...o, spoke_with: e.target.value }))} style={{ marginTop: 4, fontSize: 12 }}>
-                      <option value="">+ Pick from {bid.company_name || "client"} directory…</option>
-                      {directory.map((c) => {
-                        const nm = [c.first_name, c.last_name].filter(Boolean).join(" ") || c.email;
-                        return <option key={c.id} value={nm}>{nm}{c.title ? ` — ${c.title}` : ""}</option>;
-                      })}
-                    </select>
-                  )}
-                </div>
+                <div style={{ fontWeight: 600, fontSize: 13 }}>{e.subject || "(no subject)"}</div>
+                {expanded && (
+                  <div style={{ marginTop: 8, paddingTop: 8, borderTop: "1px solid var(--border-color)" }} onClick={(ev) => ev.stopPropagation()}>
+                    {e.spoke_with && <div style={{ fontSize: 11, color: "var(--text-secondary)", marginBottom: 4 }}>Spoke with: {e.spoke_with}</div>}
+                    {e.to_addresses && <div style={{ fontSize: 11, color: "var(--text-secondary)", marginBottom: 4 }}>To: {e.to_addresses}</div>}
+                    {e.from_address && <div style={{ fontSize: 11, color: "var(--text-secondary)", marginBottom: 4 }}>From: {e.from_address}</div>}
+                    {e.cc_addresses && <div style={{ fontSize: 11, color: "var(--text-secondary)", marginBottom: 4 }}>Cc: {e.cc_addresses}</div>}
+                    <div style={{ fontSize: 13, whiteSpace: "pre-wrap", marginTop: 6 }}>{e.body || ((e.contact_type || "email") === "email" ? "(no body logged)" : "(no note)")}</div>
+                    {e.direction === "outbound" && (e.logged_by === user.username || can?.followup_manager || can?.admin) && (
+                      <div style={{ marginTop: 8 }}>
+                        <button className="btn btn-ghost btn-sm" style={{ color: "var(--red)" }} disabled={busy} onClick={() => handleDeleteContact(e)}>Delete this follow-up</button>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
-              <div className="field" style={{ marginBottom: 8 }}>
-                <label>Next follow-up date (optional; leave blank to use the usual gap)</label>
-                <input type="date" value={other.next_date} min={new Date().toISOString().slice(0, 10)} onChange={(e) => setOther((o) => ({ ...o, next_date: e.target.value }))} style={{ maxWidth: 200 }} />
-              </div>
-              <div className="field" style={{ marginBottom: 8 }}>
-                <label>What was discussed (a line or two)</label>
-                <textarea rows={2} value={other.body} onChange={(e) => setOther((o) => ({ ...o, body: e.target.value }))} />
-              </div>
-              <button className="btn btn-accent btn-sm" onClick={handleLogOther} disabled={busy || other.body.trim().length < 3}>Log contact</button>
-            </div>
-          )}
+            );
+          })}
+          {emails.length === 0 && <div className="empty-state">No contact logged yet.</div>}
         </div>
+        {emails.length > 3 && <div className="field-help" style={{ marginTop: -6, marginBottom: 10 }}>Scroll above to see all {emails.length}.</div>}
+        </>)}
+
+        {tab === "call" && (<>
+
+        <div className="field-help" style={{ marginBottom: 8 }}>For when you spoke with someone another way. It restarts the follow-up clock like an email does.</div>
+        <div className="card">
+          <div className="field-row" style={{ flexWrap: "wrap", gap: 10, marginBottom: 6 }}>
+            <div className="field">
+              <label>How</label>
+              <select value={other.contact_type} onChange={(e) => setOther((o) => ({ ...o, contact_type: e.target.value }))}>
+                <option value="call">Phone call</option>
+                <option value="meeting">In-person conversation</option>
+                <option value="text">Text / chat message</option>
+                <option value="other">Other</option>
+              </select>
+            </div>
+            <div className="field">
+              <label>Who started it</label>
+              <select value={other.direction} onChange={(e) => setOther((o) => ({ ...o, direction: e.target.value }))}>
+                <option value="outbound">I reached out</option>
+                <option value="inbound">They contacted me</option>
+              </select>
+            </div>
+            <div className="field" style={{ flex: 1, minWidth: 180 }}>
+              <label>Spoke with</label>
+              <input value={other.spoke_with} onChange={(e) => setOther((o) => ({ ...o, spoke_with: e.target.value }))} placeholder="Name of the person" />
+              {directory.length > 0 && (
+                <select value="" onChange={(e) => e.target.value && setOther((o) => ({ ...o, spoke_with: e.target.value }))} style={{ marginTop: 4, fontSize: 12 }}>
+                  <option value="">+ Pick from {bid.company_name || "client"} directory…</option>
+                  {directory.map((c) => {
+                    const nm = [c.first_name, c.last_name].filter(Boolean).join(" ") || c.email;
+                    return <option key={c.id} value={nm}>{nm}{c.title ? ` — ${c.title}` : ""}</option>;
+                  })}
+                </select>
+              )}
+            </div>
+          </div>
+          <div className="field" style={{ marginBottom: 8 }}>
+            <label>Next follow-up date (optional; leave blank to use the usual gap)</label>
+            <input type="date" value={other.next_date} min={new Date().toISOString().slice(0, 10)} onChange={(e) => setOther((o) => ({ ...o, next_date: e.target.value }))} style={{ maxWidth: 200 }} />
+          </div>
+          <div className="field" style={{ marginBottom: 8 }}>
+            <label>What was discussed (a line or two)</label>
+            <textarea rows={3} value={other.body} onChange={(e) => setOther((o) => ({ ...o, body: e.target.value }))} />
+          </div>
+          <button className="btn btn-accent btn-sm" onClick={handleLogOther} disabled={busy || other.body.trim().length < 3}>Log contact</button>
+        </div>
+        </>)}
+
+        {tab === "scout" && (<>
+          {data.scout_latest ? <ScoutRecord run={data.scout_latest} count={data.scout_run_count} open /> : <div className="empty-state">SCOUT has no record for this bid.</div>}
+        </>)}
+
+        {tab === "stage" && (<>
+        {bid.stage === "complete" && (
+          <div className="card" style={{ background: "var(--bg-page)", marginBottom: 16 }}>
+            <div className="card-title">Handoff status</div>
+            <div className="field-help" style={{ marginBottom: 8 }}>
+              Not a pipeline stage — Procore's own Bid Board has no "handoff pending" concept, so
+              this tracks it separately on Awarded bids instead.
+            </div>
+            <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
+              <select
+                value={bid.handoff_status || "pending"}
+                disabled={!(can?.handoff_status ?? true)}
+                onChange={async (e) => { await api.patchBid(id, { handoff_status: e.target.value }); load(); onChanged?.(); }}
+              >
+                {Object.entries(HANDOFF_STATUS_LABELS).map(([k, label]) => (
+                  <option key={k} value={k}>{label}</option>
+                ))}
+              </select>
+              {bid.procore_bid_board_id ? (
+                <a
+                  className="btn btn-accent btn-sm"
+                  href={`https://lambwright.github.io/handoff/#/bids?open=${encodeURIComponent(bid.procore_bid_board_id)}`}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  Start Handoff →
+                </a>
+              ) : (
+                <span className="field-help">No Procore Bid Board ID on this bid — can't deep-link into HANDOFF.</span>
+              )}
+            </div>
+          </div>
+        )}
+        {canMove ? (
+        <>
+        <div className="card-title">Move stage</div>
+        <div className="field-row" style={{ marginBottom: 8 }}>
+          <div className="field">
+            <label>To stage</label>
+            <select value={toStage} onChange={(e) => { setToStage(e.target.value); setStageFields({}); setStageError(null); }}>
+              <option value="">— select —</option>
+              {STAGE_ORDER.filter((s) => s !== bid.stage).map((s) => (
+                <option key={s} value={s}>{STAGE_LABELS[s]}</option>
+              ))}
+            </select>
+          </div>
+        </div>
+        {requirements.length > 0 && (
+          <div className="field-row" style={{ marginBottom: 8 }}>
+            {requirements.map(([field, label, type]) => (
+              <div className="field" key={field}>
+                <label>{label}</label>
+                <input
+                  type={type === "number" ? "number" : type === "date" ? "date" : "text"}
+                  value={stageFields[field] ?? bid[field] ?? ""}
+                  onChange={(e) => setStageFields((f) => ({ ...f, [field]: e.target.value }))}
+                />
+              </div>
+            ))}
+          </div>
+        )}
+        </>
+        ) : (
+          <div className="field-help" style={{ marginBottom: 12 }}>Only estimators and admins can move a bid between stages.</div>
+        )}
+        {canMove && toStage && (
+          <button className="btn btn-accent btn-sm" onClick={handleMoveStage} disabled={busy} style={{ marginBottom: 16 }}>
+            Move to {STAGE_LABELS[toStage]}
+          </button>
+        )}
+        <div className="card-title">Stage history</div>
+        <div className="row-list" style={{ maxHeight: 120, overflowY: "auto", marginBottom: 16 }}>
+          {stage_history.map((h) => (
+            <div key={h.id} style={{ fontSize: 11, color: "var(--text-secondary)" }}>
+              {new Date(h.changed_at).toLocaleString()} — {h.from_stage ? STAGE_LABELS[h.from_stage] : "created"} → {STAGE_LABELS[h.to_stage]} ({h.changed_by})
+            </div>
+          ))}
+        </div>
+        </>)}
 
         {chasePrompt && (
           <div className="modal-backdrop" style={{ zIndex: 60 }} onClick={(e) => e.stopPropagation()}>
@@ -584,15 +627,6 @@ export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, 
             </div>
           </div>
         )}
-
-        <div className="card-title">Stage history</div>
-        <div className="row-list" style={{ maxHeight: 120, overflowY: "auto", marginBottom: 16 }}>
-          {stage_history.map((h) => (
-            <div key={h.id} style={{ fontSize: 11, color: "var(--text-secondary)" }}>
-              {new Date(h.changed_at).toLocaleString()} — {h.from_stage ? STAGE_LABELS[h.from_stage] : "created"} → {STAGE_LABELS[h.to_stage]} ({h.changed_by})
-            </div>
-          ))}
-        </div>
 
         <div className="modal-actions"><button className="btn btn-ghost" onClick={onClose}>Close</button></div>
       </div>

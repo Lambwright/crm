@@ -3,13 +3,10 @@ import { api } from "../api.js";
 import { BOARD_STAGES, STAGE_LABELS, STAGE_REQUIREMENTS } from "../stages.js";
 import BidDetail from "./BidDetail.jsx";
 
-// Ben, 2026-10-01: "if I'm an estimator, admin or super admin": the same people who can move a bid
-// between stages, straight from the role matrix (HELM).
-function canStartHandoff(user, assignableUsers, access) {
-  return Boolean(user && access && access.can?.move_stages);
-}
-
-const HANDOFF_URL = (boardId) => `https://lambwright.github.io/handoff/#/bids?open=${encodeURIComponent(boardId)}`;
+// A follow-up date is a plain calendar day (no time), shown like "Dec 9". The server sends it as a
+// timestamp at midnight UTC, so only the date part is used, and it is placed at midday so no time
+// zone can move it to another day.
+const fmtDay = (d) => new Date(String(d).slice(0, 10) + "T12:00:00").toLocaleDateString("en-CA", { month: "short", day: "numeric" });
 
 const SORTS = {
   updated: { label: "Recently updated", cmp: (a, b) => new Date(b.updated_at) - new Date(a.updated_at) },
@@ -26,7 +23,7 @@ export default function BidBoard({ user, access, assignableUsers = [], onNotific
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [selectedId, setSelectedId] = useState(null);
-  const [gatedMove, setGatedMove] = useState(null); // { id, toStage, autoHandoff? } — a drop (or Start Handoff click) that needs required fields first
+  const [gatedMove, setGatedMove] = useState(null); // { id, toStage } — a drop that needs required fields first
   const [showClosed, setShowClosed] = useState(false);
   const [search, setSearch] = useState("");
   const [sortKey, setSortKey] = useState("updated");
@@ -91,25 +88,6 @@ export default function BidBoard({ user, access, assignableUsers = [], onNotific
     }
   }
 
-  // One action from the card itself, not "find the Awarded column, drag it
-  // there, notice a link appeared, click that too" (Ben, 2026-10-01):
-  // already-awarded bids jump straight into HANDOFF; anything else opens
-  // the bid pre-aimed at Awarded, and completing that move (final value +
-  // award date — can't skip those, they're real required fields) continues
-  // straight into HANDOFF on its own.
-  function handleStartHandoff(e, bid) {
-    e.stopPropagation();
-    if (!bid.procore_bid_board_id) {
-      setError(`"${bid.project_name}" has no Procore Bid Board ID — can't start a handoff for it.`);
-      return;
-    }
-    if (bid.stage === "complete") {
-      window.open(HANDOFF_URL(bid.procore_bid_board_id), "_blank");
-      return;
-    }
-    setGatedMove({ id: bid.id, toStage: "complete", autoHandoff: true });
-  }
-
   return (
     <>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12, gap: 12, flexWrap: "wrap" }}>
@@ -152,13 +130,12 @@ export default function BidBoard({ user, access, assignableUsers = [], onNotific
               >
                 {stageBids.map((bid) => (
                   <div
-                    className={`pipeline-card${bid.has_activity ? " has-activity" : ""}${draggingId === bid.id ? " dragging" : ""}`}
+                    className={`pipeline-card${draggingId === bid.id ? " dragging" : ""}`}
                     key={bid.id}
                     draggable={canMove}
                     onDragStart={(e) => { e.dataTransfer.setData("text/plain", bid.id); setDraggingId(bid.id); }}
                     onDragEnd={() => { setDraggingId(null); setDragOverStage(null); }}
                     onClick={() => setSelectedId(bid.id)}
-                    title={bid.has_activity ? "Has recent activity (email logged, a stage move, or a follow-up noted)" : undefined}
                   >
                     <div className="pipeline-card-title">
                       {bid.company_hot_lead && <span className="hot-lead-flame">🔥 </span>}
@@ -172,17 +149,8 @@ export default function BidBoard({ user, access, assignableUsers = [], onNotific
                     )}
                     <div className="pipeline-card-meta">
                       <span>{bid.scout_tier ? `Tier ${bid.scout_tier}` : ""}</span>
-                      <span>{bid.next_action_date ? `Next: ${bid.next_action_date}` : ""}</span>
+                      <span title="The day the next follow-up on this bid is due">{bid.next_action_date ? `Follow-up: ${fmtDay(bid.next_action_date)}` : ""}</span>
                     </div>
-                    {stage !== "complete" && canStartHandoff(user, assignableUsers, access) && (
-                      <button
-                        className="btn btn-accent btn-sm"
-                        style={{ marginTop: 8, width: "100%" }}
-                        onClick={(e) => handleStartHandoff(e, bid)}
-                      >
-                        🚀 Start Handoff
-                      </button>
-                    )}
                   </div>
                 ))}
                 {stageBids.length === 0 && <div className="empty-state" style={{ padding: 12, fontSize: 11 }}>—</div>}

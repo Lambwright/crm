@@ -8,13 +8,9 @@
 // awarded (and to whom), and whether we are still in the running. So once a
 // quote is out, every draft asks those things in plain words.
 //
-// Grouped by what's actually true at that point, not by every Procore stage —
-// see stages.js STAGE_LABELS for the display names:
-// (Procore codes since the 2026-11-18 relabel, see stages.js):
-//   - before the quote goes out (RFQ, Invitation, Estimating Queue = to_do)
-//   - quote just submitted (Submitted = estimating)
-//   - quote out for weeks (Active 30-60 = bid_submitted, Active 60-90 = accepted)
-//   - on hold (On Hold 120 days+ = in_progress, Watch List = delayed)
+// Grouped by what's actually true at that point: before the quote goes out (RFQ, Invitation,
+// Estimating Queue), or after it has gone out, split by how long ago (see below). Procore bucket names
+// (Procore codes since the 2026-11-18 relabel, see stages.js) decide only which of those two it is.
 const PRE_SUBMISSION = new Set(["rfq", "invitation", "to_do"]);
 const SUBMITTED = new Set(["estimating"]);
 const AGED = new Set(["bid_submitted", "accepted"]);
@@ -35,30 +31,31 @@ const PRE = [
   (p) => `Following up on ${p}. If it helps, we can talk through scope or alternates before your bid closes. Just let us know what would be most useful.`,
 ];
 
-const SUBMITTED_V = (bid) => {
-  const sub = bid.submitted_date ? ` (sent ${String(bid.submitted_date).slice(0, 10)})` : "";
-  return [
-    (p) => `I'm following up on our quote for ${p}${sub}. Did you receive it all right? If you've had a chance to look it over, do you have any questions or concerns we can help with? And are we still in the running?`,
-    (p) => `Just checking that our pricing for ${p}${sub} reached you. Have you started reviewing the bids? Do you have any questions or concerns about our pricing or the scope we've identified? We'd appreciate knowing where we stand.`,
-    (p) => `We sent over our quote for ${p}${sub} and wanted to be sure it got to the right person. Do you have any questions or concerns about our pricing or the scope we've identified? Do you have a sense of when a decision will be made?`,
-    (p) => `Following up on ${p}${sub}. Has the project been awarded yet, and if so, could you let us know how we made out? If it's still open, do you have any questions or concerns about our pricing or the scope we've identified?`,
-    (p) => `Hoping you got our quote for ${p}${sub}. Any questions, concerns, or scope changes since you received it? We'd also like to know if we're still being considered.`,
-  ];
-};
+// Once a quote is out the wording follows how long ago it went out, never Procore's bucket names
+// (Ben, 2026-12-15: the client doesn't know a project is "On Hold" or "Active (60-90 days)", those are
+// ours). Each draft stays vague on purpose: did the quote land, what do you think of it, is there
+// anything further to discuss, has it been awarded, and are we still in the running. Never an offer to
+// re-price.
+const FRESH_DAYS = 21;
+const OLD_DAYS = 75;
 
-const AGED_V = (bid) => {
-  const sub = bid.submitted_date ? ` on ${String(bid.submitted_date).slice(0, 10)}` : "";
-  return [
-    (p) => `It's been a little while since we sent our quote for ${p}${sub}, so I wanted to check in. Has a decision been made? If it's been awarded, we'd appreciate knowing the outcome either way, and if not, are we still in the running?`,
-    (p) => `Checking back on ${p}. We sent pricing${sub} and haven't heard since. Did the quote reach you, and do you have any questions or concerns on it? A quick yes or no on whether we're still in the picture would help us plan.`,
-    (p) => `I wanted to follow up on ${p}. Is the project still going ahead, and where are you in choosing a contractor? Do you have any questions or concerns about our pricing or the scope we've identified?`,
-    (p) => `Following up on our quote for ${p}${sub}. Have you made your decision? Whatever the result, we'd value the feedback. If it's still open, is there anything we can clarify to help?`,
-  ];
-};
+const RECENT = [
+  (p) => `We're following up on our quote for ${p}. We wanted to know what you thought of our pricing, and whether there are any further conversations we could have. Are we still in the running?`,
+  (p) => `Just checking that our pricing for ${p} reached you. Do you have any questions or concerns we can help with, and is there anything further you'd like to discuss?`,
+  (p) => `I'm following up on ${p}. Have you had a chance to look over our quote? We'd welcome any thoughts on it, and any further conversation that would help.`,
+  (p) => `Hoping our quote for ${p} got to the right person. What did you think of it? We'd also like to know where we stand, and whether a decision date has been set.`,
+];
 
-const HOLD_V = [
-  (p) => `I'm checking in on ${p}, which we understand is on hold. Is the project still going ahead, and do you have a sense of when it might move again? When it does, do you have any questions or concerns about our pricing or the scope we've identified?`,
-  (p) => `Following up on ${p}. Has anything changed on timing or scope since our quote? Let us know if the project is back on, and whether we're still in the running.`,
+const MIDDLE = [
+  (p) => `It's been a few weeks since we sent our quote for ${p}, so I wanted to check in. Has a decision been made? If it's still open, are we still in the running, and is there anything further we could discuss?`,
+  (p) => `Checking back on ${p}. Did our quote reach you, and do you have any thoughts or questions on it? A quick update on where things stand would help us plan.`,
+  (p) => `Following up on ${p}. Is the project moving ahead, and where are you in choosing a contractor? We'd be glad to talk through anything on our quote.`,
+];
+
+const OLD = [
+  (p) => `Our quote for ${p} is quite old now, so I wanted to check in. Has the project been awarded? Whatever the outcome, we'd appreciate knowing, and if it's still open we'd be glad to talk.`,
+  (p) => `I'm following up on ${p}. It's been some time since we quoted. Has it been awarded, or is it still being worked out? A quick update either way would be appreciated.`,
+  (p) => `Checking in on ${p}, as it's been a while. Is it still going ahead, and do you know how it was awarded? We'd value the feedback.`,
 ];
 
 const OTHER = [
@@ -66,11 +63,20 @@ const OTHER = [
   (p) => `Just checking in regarding ${p}. Is there anything you need from us?`,
 ];
 
+// Days since the quote went out: the submitted date, or when the bid was created for older bids that
+// never had one (the same rule the follow-up timing uses).
+function quoteAgeDays(bid) {
+  const from = bid.submitted_date || bid.created_at;
+  const t = from ? new Date(from).getTime() : NaN;
+  return Number.isNaN(t) ? 0 : Math.floor((Date.now() - t) / 86400000);
+}
+
 function pool(bid) {
   if (PRE_SUBMISSION.has(bid.stage)) return PRE;
-  if (SUBMITTED.has(bid.stage)) return SUBMITTED_V(bid);
-  if (AGED.has(bid.stage)) return AGED_V(bid);
-  if (ON_HOLD.has(bid.stage)) return HOLD_V;
+  if (SUBMITTED.has(bid.stage) || AGED.has(bid.stage) || ON_HOLD.has(bid.stage)) {
+    const age = quoteAgeDays(bid);
+    return age >= OLD_DAYS ? OLD : age >= FRESH_DAYS ? MIDDLE : RECENT;
+  }
   return OTHER;
 }
 

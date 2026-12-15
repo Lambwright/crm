@@ -54,6 +54,7 @@
 //    row (netsuite_sync_status/netsuite_sync_error) and never blocks the save.
 
 import { neon } from "@neondatabase/serverless";
+import { procoreCheck, procoreWebhookSetup, procoreWebhookStatus } from "./procore.js";
 
 // ---------------------------------------------------------------------------
 // HTTP plumbing
@@ -2013,7 +2014,7 @@ async function handleFollowupDashboard(env, sql, user) {
   }
   const logged = await sql`
     select logged_by, count(*) filter (where sent_at > now() - interval '7 days')::int as d7, count(*) filter (where sent_at > now() - interval '30 days')::int as d30
-    from bid_emails where (direction = 'outbound' or contact_type <> 'email') and sent_at > now() - interval '30 days' group by logged_by`;
+    from bid_emails where deleted_at is null and (direction = 'outbound' or contact_type <> 'email') and sent_at > now() - interval '30 days' group by logged_by`;
   for (const l of logged) if (stats.has(l.logged_by)) { const st = stats.get(l.logged_by); st.logged_7d = l.d7; st.logged_30d = l.d30; }
   const team = [...stats.values()].map((x) => ({ ...x, logged_7d: x.logged_7d || 0, logged_30d: x.logged_30d || 0 })).sort((a, b) => b.overdue - a.overdue || b.open - a.open);
 
@@ -2422,7 +2423,7 @@ async function handleBidsList(url, sql, user) {
   // the top" + highlight behavior (Ben, 2026-09).
   const rows = await sql`
     select b.*, c.name as company_name, c.hot_lead as company_hot_lead,
-      (exists(select 1 from bid_emails e where e.bid_id = b.id)
+      (exists(select 1 from bid_emails e where e.bid_id = b.id and e.deleted_at is null)
         or (select count(*) from bid_stage_history h where h.bid_id = b.id) > 1
         or b.next_action is not null) as has_activity
     from bids b left join companies c on c.id = b.company_id
@@ -2446,7 +2447,7 @@ async function handleBidDetail(id, sql, user) {
   const denied = await bidAccess(sql, user, rows[0]);
   if (denied) return denied;
   const history = await sql`select * from bid_stage_history where bid_id = ${id} order by changed_at desc`;
-  const emails = await sql`select * from bid_emails where bid_id = ${id} order by sent_at desc`;
+  const emails = await sql`select * from bid_emails where bid_id = ${id} and deleted_at is null order by sent_at desc`;
   // The customer's directory contacts, so a follow-up's recipient can be picked
   // without leaving the bid (a PM has no Companies tab).
   const contacts = rows[0].company_id
@@ -2784,8 +2785,52 @@ async function handleEmailsList(bidId, sql, user) {
   const [b] = await sql`select id, owner_username, estimator_username from bids where id = ${bidId}`;
   const denied = b ? await bidAccess(sql, user, b) : null;
   if (denied) return denied;
-  const rows = await sql`select * from bid_emails where bid_id = ${bidId} order by sent_at desc`;
+  const rows = await sql`select * from bid_emails where bid_id = ${bidId} and deleted_at is null order by sent_at desc`;
   return json({ emails: rows });
+}
+
+// Takes back an outgoing follow-up that shouldn't be on the log (Ben, 2026-12-15): for example the
+// mail app was opened and the email never sent, since logging happens before sending. The row is kept
+// but hidden (deleted_at, deleted_by), so there is always a record of who removed what, and it stops
+// counting everywhere: the log, unanswered-contact counts and the follow-ups-completed totals.
+// Only outgoing contacts can be removed (what a client wrote or said to us is a record, not ours to
+// withdraw), and only by whoever logged it, a follow-up manager or an admin. If it was the latest
+// contact, the follow-up date goes back to what it would be without it: the contact before it plus the
+// usual gap (so it can come back overdue), or due today if nothing else was logged. A date someone
+// deliberately moved to, and that is still ahead, is left alone.
+async function handleEmailDelete(bidId, emailId, sql, user) {
+  const [bid] = await sql`select * from bids where id = ${bidId}`;
+  if (!bid) return json({ error: "bid_not_found" }, 404);
+  const accessDenied = await bidAccess(sql, user, bid);
+  if (accessDenied) return accessDenied;
+  const [row] = await sql`select * from bid_emails where id = ${emailId} and bid_id = ${bidId} and deleted_at is null`;
+  if (!row) return json({ error: "not_found", detail: "That contact isn't on the log (it may already have been removed)." }, 404);
+  const isOutgoing = row.direction === "outbound";
+  if (!isOutgoing) return json({ error: "inbound_kept", detail: "Only follow-ups we sent can be removed." }, 400);
+  if (!(row.logged_by === user.username || isFollowupManager(user) || isCrmAdmin(user))) {
+    return json({ error: "forbidden", detail: "Only the person who logged it, a follow-up manager or an admin can remove it." }, 403);
+  }
+  await sql`update bid_emails set deleted_at = now(), deleted_by = ${user.username} where id = ${emailId}`;
+
+  let nextDate = bid.next_action_date ? dayOf(bid.next_action_date) : null;
+  const [latest] = await sql`select sent_at from bid_emails where bid_id = ${bidId} and deleted_at is null order by sent_at desc limit 1`;
+  const wasLatest = !latest || new Date(row.sent_at).getTime() >= new Date(latest.sent_at).getTime();
+  const open = !["complete", "lost", "no_bid"].includes(bid.stage);
+  if (wasLatest && open) {
+    const today = userToday(user);
+    const [moved] = await sql`select to_date, reason from bid_followup_events where bid_id = ${bid.id} and kind = 'postpone' order by created_at desc limit 1`;
+    const deliberate = nextDate && moved && dayOf(moved.to_date) === nextDate && nextDate > today && !String(moved.reason || "").startsWith("Set while logging");
+    if (!deliberate) {
+      const settings = await getCrmSettings(sql);
+      const cad = cadenceFor(settings, await bidPriority(sql, bid));
+      nextDate = latest
+        ? autoFollowUpDate(cad, bid.stage, null, { force: true, today: dayOf(latest.sent_at) })
+        : today;
+      await sql`update bids set next_action_date = ${nextDate}, updated_at = now() where id = ${bidId}`;
+    }
+  }
+  const unanswered = await unansweredContacts(sql, bidId);
+  return json({ ok: true, next_action_date: nextDate, unanswered });
 }
 
 const CONTACT_TYPES = { email: "Email", call: "Phone call", meeting: "In-person conversation", text: "Text / chat message", other: "Other contact" };
@@ -2795,8 +2840,8 @@ const isIsoDay = (d) => /^\d{4}-\d{2}-\d{2}$/.test(d || "") && !Number.isNaN(new
 async function unansweredContacts(sql, bidId) {
   const [{ n }] = await sql`
     select count(*)::int as n from bid_emails
-    where bid_id = ${bidId} and direction = 'outbound'
-      and sent_at > coalesce((select max(sent_at) from bid_emails where bid_id = ${bidId} and direction = 'inbound'), 'epoch'::timestamptz)`;
+    where bid_id = ${bidId} and direction = 'outbound' and deleted_at is null
+      and sent_at > coalesce((select max(sent_at) from bid_emails where bid_id = ${bidId} and direction = 'inbound' and deleted_at is null), 'epoch'::timestamptz)`;
   return n;
 }
 
@@ -3031,6 +3076,25 @@ async function handleFollowupCounts(sql, user) {
 // scanner that could trip the same "too many concurrent Procore calls"
 // lockout from 2026-09 — see kickoff prompt "Procore rate limiting".
 // ---------------------------------------------------------------------------
+
+// Procore's webhook delivery proves itself with the Authorization header set when the hook was created
+// (the PROCORE_WEBHOOK_SECRET Worker secret).
+function isProcoreWebhookCaller(request, env) {
+  const h = request.headers.get("Authorization") || "";
+  return Boolean(env.PROCORE_WEBHOOK_SECRET) && h === `Bearer ${env.PROCORE_WEBHOOK_SECRET}`;
+}
+
+// Stores every delivery as it came; answers 200 straight away so Procore doesn't retry. For now this is
+// a test: nothing acts on the events yet.
+async function handleProcoreWebhook(request, sql) {
+  let payload = null;
+  try { payload = await request.json(); } catch { payload = null; }
+  const ev = payload && typeof payload === "object" ? payload : {};
+  const str = (v) => (v == null ? null : String(v).slice(0, 200));
+  await sql`insert into procore_webhook_events (resource_name, event_type, resource_id, payload)
+    values (${str(ev.resource_name)}, ${str(ev.event_type)}, ${str(ev.resource_id)}, ${JSON.stringify(payload)}::jsonb)`;
+  return json({ ok: true });
+}
 
 function isSyncCaller(request, env) {
   const key = request.headers.get("X-Crm-Sync-Key");
@@ -3631,6 +3695,26 @@ SELF_MIGRATIONS.push({
        'in_progress', ${col}->'delayed', 'delayed', ${col}->'delayed'))
      where ${col} is not null and jsonb_typeof(${col}) = 'object' and ${col} <> '{}'::jsonb`),
 });
+SELF_MIGRATIONS.push({
+  // A removed follow-up stays as a row (who and when) but no longer counts anywhere.
+  id: "029_bid_emails_soft_delete",
+  statements: [
+    `alter table bid_emails add column if not exists deleted_at timestamptz`,
+    `alter table bid_emails add column if not exists deleted_by text`,
+  ],
+});
+SELF_MIGRATIONS.push({
+  // Deliveries from Procore's webhook, kept while we test whether it fires for Bid Board changes.
+  id: "030_procore_webhook_events",
+  statements: [
+    `create table if not exists procore_webhook_events (
+      id bigserial primary key,
+      received_at timestamptz not null default now(),
+      resource_name text, event_type text, resource_id text,
+      payload jsonb
+    )`,
+  ],
+});
 let schemaReady = null;
 function ensureSchema(sql) {
   if (!schemaReady) {
@@ -3888,7 +3972,7 @@ async function handleDashboardSummary(sql, range, { includeArchived = INCLUDE_AR
   // — the tab and the Pipeline's own compose-and-log box write to the same
   // table, and distinguishing "was this technically overdue" isn't tracked.
   const followupsCompleted = await sql`
-    select count(*)::int as count from bid_emails where (direction = 'outbound' or contact_type <> 'email') and sent_at >= ${cutoffIso} and sent_at < ${endIso}`;
+    select count(*)::int as count from bid_emails where deleted_at is null and (direction = 'outbound' or contact_type <> 'email') and sent_at >= ${cutoffIso} and sent_at < ${endIso}`;
 
   // Per-customer breakdown for the period (Ben, 2026-10-06), on the same
   // status-change basis as the headline figures so the two reconcile exactly:
@@ -4052,6 +4136,10 @@ async function handleRequest(request, env) {
           if (!auth.ok) return json({ error: "unauthorized", reason: auth.reason }, 401);
         }
         return await handleCompanyLookup(url, sql);
+      }
+      if (url.pathname === "/procore-webhook" && request.method === "POST") {
+        if (!isProcoreWebhookCaller(request, env)) return json({ error: "unauthorized" }, 401);
+        return await handleProcoreWebhook(request, sql);
       }
       if (url.pathname === "/internal/project-financials" && request.method === "POST") {
         if (!isFinanceCaller(request, env)) return json({ error: "unauthorized" }, 401);
@@ -4306,6 +4394,7 @@ async function handleRequest(request, env) {
         if (isUuid(parts[1]) && parts[2] === "stage" && request.method === "POST") return withRefresh(await handleBidStageChange(parts[1], request, sql, env, auth.user));
         if (isUuid(parts[1]) && parts[2] === "emails" && request.method === "GET") return withRefresh(await handleEmailsList(parts[1], sql, auth.user));
         if (isUuid(parts[1]) && parts[2] === "emails" && request.method === "POST") return withRefresh(await handleEmailCreate(parts[1], request, sql, auth.user));
+        if (isUuid(parts[1]) && parts[2] === "emails" && isUuid(parts[3]) && request.method === "DELETE") return withRefresh(await handleEmailDelete(parts[1], parts[3], sql, auth.user));
         if (isUuid(parts[1]) && parts[2] === "followup-date" && request.method === "POST") return withRefresh(await handleFollowupDateSet(parts[1], request, sql, auth.user));
         if (isUuid(parts[1]) && parts[2] === "refresh-contacts" && request.method === "POST") return withRefresh(await handleRefreshContacts(parts[1], request, env, sql, auth.user));
         if (isUuid(parts[1]) && parts[2] === "chase" && request.method === "POST") return withRefresh(await handleChase(parts[1], request, env, sql, auth.user));
@@ -4328,6 +4417,16 @@ async function handleRequest(request, env) {
       if (url.pathname.startsWith("/admin/scout-import") && request.method === "POST") return withRefresh(await handleScoutImport(request, url, sql, auth.user));
       if (url.pathname.startsWith("/admin/contacts-import") && request.method === "POST") return withRefresh(await handleContactsImport(request, url, sql, auth.user));
       if (url.pathname.startsWith("/admin/companies/merge")) return withRefresh(await handleCompanyMerge(request, url, sql, auth.user));
+      if (url.pathname === "/admin/procore-webhook" && request.method === "GET") {
+        if (!isCrmAdmin(auth.user)) return withRefresh(forbidden("Admin access required."));
+        const events = await sql`select id, received_at, resource_name, event_type, resource_id, payload from procore_webhook_events order by id desc limit 30`;
+        return withRefresh(json({ hook: await procoreWebhookStatus(env), events }));
+      }
+      if (url.pathname === "/admin/procore-webhook/setup" && request.method === "POST") {
+        if (!isCrmAdmin(auth.user)) return withRefresh(forbidden("Admin access required."));
+        return withRefresh(json(await procoreWebhookSetup(env)));
+      }
+      if (url.pathname === "/admin/procore-check" && request.method === "GET") return withRefresh(isCrmAdmin(auth.user) ? json(await procoreCheck(env)) : forbidden("Admin access required."));
       if (url.pathname.startsWith("/admin/netsuite-sync")) return withRefresh(await handleNsSyncRoute(request, url, sql, env, auth.user));
       if (url.pathname === "/followups/counts" && request.method === "GET") return withRefresh(await handleFollowupCounts(sql, auth.user));
       if (parts[0] === "followups" && parts[1] === "help" && isUuid(parts[2]) && parts[3] === "resolve" && request.method === "POST") return withRefresh(await handleHelpResolve(parts[2], request, sql, auth.user));

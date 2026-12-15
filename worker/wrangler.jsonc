@@ -18,6 +18,9 @@
 	],
 	"vars": {
 		"CURRENT_APP": "CRM",
+		// CRM's own Procore app (secrets PROCORE_CLIENT_ID / PROCORE_CLIENT_SECRET; see src/procore.js).
+		"PROCORE_COMPANY_ID": "562949953508586",
+		"PROCORE_API_BASE": "https://us02.procore.com",
 		// Access is decided entirely by Einbau ID's role matrix (HELM); no username or role list lives here.
 		// TODO(ben): the exact NetSuite Customer custom-field script id that
 		// should receive the hot-lead flag/weight during the parallel-run
@@ -59,6 +62,8 @@
 	 *   HANDOFF_SERVICE_KEY   - same value as handoff-worker's own secret; sent as X-Handoff-Service-Key to read the Procore region list
 	 *   CRM_PAYSCORE_KEY      - shared secret netsuite-worker sends as X-CRM-Payscore-Key when pushing customer payment scores to /internal/payment-scores
 	 *   CRM_FINANCE_KEY       - shared secret with ledger-worker: X-CRM-Finance-Key on /internal/project-financials (and when CRM asks LEDGER to refresh a project)
+	 *   PROCORE_CLIENT_ID / PROCORE_CLIENT_SECRET - CRM's own Procore app (production credentials), read-only use for now
+	 *   PROCORE_WEBHOOK_SECRET - sent by Procore as the Authorization header on webhook deliveries to /procore-webhook
 	 *   CRM_ADMIN_KEY         - shared secret for the one-off /internal/admin/migrate runner (X-Crm-Admin-Key)
 	 */
 }

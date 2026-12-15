@@ -59,6 +59,7 @@ export const api = {
   // Tender emails
   listEmails: (bidId) => request(`/bids/${bidId}/emails`),
   logEmail: (bidId, fields) => request(`/bids/${bidId}/emails`, { method: "POST", body: fields }),
+  deleteEmail: (bidId, emailId) => request(`/bids/${bidId}/emails/${emailId}`, { method: "DELETE" }),
 
   // Notifications
   listNotifications: (status) => request(`/notifications${status ? `?status=${encodeURIComponent(status)}` : ""}`),
