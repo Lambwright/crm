@@ -29,6 +29,9 @@ export default function BidBoard({ user, access, assignableUsers = [], onNotific
   const [sortKey, setSortKey] = useState("updated");
   const [dragOverStage, setDragOverStage] = useState(null);
   const [draggingId, setDraggingId] = useState(null);
+  // Bids that look old enough for the next bucket: a preview for estimators, nothing is moved.
+  const [aging, setAging] = useState(null);
+  const [agingOpen, setAgingOpen] = useState(false);
 
   const load = useCallback(() => {
     setLoading(true);
@@ -39,6 +42,9 @@ export default function BidBoard({ user, access, assignableUsers = [], onNotific
   useEffect(() => {
     load();
   }, [load]);
+  useEffect(() => {
+    if (can?.move_stages) api.agingPreview().then(setAging).catch(() => {});
+  }, [can?.move_stages]);
 
   const columns = showClosed ? [...BOARD_STAGES, "complete", "lost", "no_bid"] : BOARD_STAGES;
 
@@ -117,6 +123,39 @@ export default function BidBoard({ user, access, assignableUsers = [], onNotific
         <button className="btn btn-ghost btn-sm" onClick={load} disabled={loading}>{loading ? "↻ …" : "↻ Refresh"}</button>
       </div>
       {error && <div className="card" style={{ color: "var(--red)" }}>{error}</div>}
+      {aging && aging.items.length > 0 && (
+        <div className="card" style={{ marginBottom: 12 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+            <div>
+              <strong>{aging.items.length}</strong> bid{aging.items.length === 1 ? "" : "s"} look old enough for the next bucket.
+              <span className="field-help" style={{ marginLeft: 8 }}>Preview only. Nothing has been moved.</span>
+            </div>
+            <button className="btn btn-ghost btn-sm" onClick={() => setAgingOpen((o) => !o)}>{agingOpen ? "Hide" : "Show"}</button>
+          </div>
+          {agingOpen && (
+            <>
+              <table className="data-table" style={{ marginTop: 10 }}>
+                <thead><tr><th>Bid</th><th>Now</th><th>Would move to</th><th className="num">Days</th><th>Counted</th></tr></thead>
+                <tbody>
+                  {aging.items.map((it) => (
+                    <tr key={it.id} style={{ cursor: "pointer" }} onClick={() => setSelectedId(it.id)}>
+                      <td>{it.project_name}<div className="row-secondary">{it.company_name || "—"}</div></td>
+                      <td>{STAGE_LABELS[it.from]}</td>
+                      <td>{STAGE_LABELS[it.to]}</td>
+                      <td className="num">{it.days}</td>
+                      <td className="row-secondary">{it.basis}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <div className="field-help" style={{ marginTop: 8 }}>
+                The clock starts at submission: at 30 days a bid moves to Active (30-60 days), at 60 to Active (60-90+ days), at 120 to On Hold (120 days+), where it stays until moved by hand.
+                {aging.unknown_age > 0 ? ` ${aging.unknown_age} bids have no age yet (they fill in on the next scan).` : ""}
+              </div>
+            </>
+          )}
+        </div>
+      )}
       <div className="pipeline-board">
         {columns.map((stage) => {
           const stageBids = bidsForColumn(stage);
@@ -147,6 +186,11 @@ export default function BidBoard({ user, access, assignableUsers = [], onNotific
                       {bid.project_name}
                     </div>
                     <div className="pipeline-card-company">{bid.company_name || "—"}</div>
+                    {["missing", "not_in_directory"].includes(bid.procore_contact_state) && ["estimating", "bid_submitted", "accepted", "in_progress", "delayed"].includes(bid.stage) && (
+                      <div style={{ fontSize: 10, color: "var(--yellow)", marginBottom: 4 }} title="Follow-ups need a primary contact who is a person in the Procore directory">
+                        ⚠ {bid.procore_contact_state === "missing" ? "No primary contact" : "Contact not in directory"}
+                      </div>
+                    )}
                     {bid.client_award_status === "awarded" && !["complete", "lost", "no_bid"].includes(bid.stage) && (
                       <div style={{ fontSize: 10, color: "var(--accent)", marginBottom: 4 }} title="The client has told us the project is awarded">Client awarded</div>
                     )}

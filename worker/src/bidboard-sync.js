@@ -30,6 +30,13 @@ export function toRow(rec) {
     total: Number.isFinite(total) && total > 0 ? total : null,
     due_date: rec.due_date || null,
     created_at: rec.created_on || null, // Procore calls it created_on
+    status_changed_at: rec.last_status_change || null, // when it entered its current bucket
+    // The bid's primary contact on the board: null when none; id "0" or empty when it is just typed in and isn't a
+    // person in the Procore directory.
+    has_contact_field: "primary_contact" in rec,
+    primary_contact: rec.primary_contact && typeof rec.primary_contact === "object"
+      ? { id: rec.primary_contact.id != null ? String(rec.primary_contact.id) : null, name: rec.primary_contact.name || null, email: rec.primary_contact.email || null, phone: rec.primary_contact.phone || null }
+      : null,
   };
 }
 

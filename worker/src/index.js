@@ -54,7 +54,7 @@
 //    row (netsuite_sync_status/netsuite_sync_error) and never blocks the save.
 
 import { neon } from "@neondatabase/serverless";
-import { readBoardPages, toRow, isActiveRecord } from "./bidboard-sync.js";
+import { readBoardPages, readOneBid, toRow, isActiveRecord } from "./bidboard-sync.js";
 import { procoreConfigured } from "./procore.js";
 import { procoreBidShape, procoreWriteStatus } from "./procore.js";
 import { procoreCheck, procoreWebhookRemove, procoreWebhookSetup, procoreWebhookStatus } from "./procore.js";
@@ -3113,6 +3113,122 @@ async function handleAwardStatus(bidId, request, sql, env, user) {
   return json({ ok: true, client_award_status: status, next_action_date: next });
 }
 
+// ---------------------------------------------------------------------------
+// Refresh on open (Ben, 2026-12-15). Opening a bid checks just that bid against Procore (1 call) so the
+// pop-out shows its real bucket. There is deliberately NO "refresh now" button and no bulk version: each bid is
+// checked at most once every 10 minutes, the whole app at most 100 of these an hour, never while Procore has
+// asked us to back off, and only for open bids that have a Procore record.
+// ---------------------------------------------------------------------------
+// Keeps a bid's primary contact as Procore has it (only a single-bid read carries it): 'ok' when it is a person in the
+// Procore directory, 'not_in_directory' when it was typed in (no directory id), 'missing' when there is none.
+// A bid with no CRM contact gets tied to a contact of its company that has the same email.
+async function saveBidContact(sql, bidId, rec) {
+  const pc = rec && rec.primary_contact && typeof rec.primary_contact === "object" ? rec.primary_contact : null;
+  const name = pc?.name || null, email = pc?.email || null, phone = pc?.phone || null;
+  const id = pc && pc.id != null ? String(pc.id) : "";
+  const state = !pc || (!email && !name) ? "missing" : (!id || id === "0" ? "not_in_directory" : "ok");
+  await sql`update bids set procore_contact_state = ${state}, procore_contact_name = ${name}, procore_contact_email = ${email}, procore_contact_phone = ${phone},
+      contact_id = coalesce(contact_id, (select ct.id from contacts ct where ct.company_id = bids.company_id and ${email}::text is not null and lower(ct.email) = lower(${email}::text) order by ct.created_at limit 1)),
+      procore_checked_at = now()
+    where id = ${bidId}`;
+  return state;
+}
+const CONTACT_FILL_PER_RUN = 25;
+// Each hourly run also re-reads up to 25 follow-up bids whose contact has never been read or is over a week old, so the
+// whole list fills in over a working day and stays fresh at a few calls an hour. Stops at the first 429.
+async function fillBidContacts(env, sql, callsLeft) {
+  const limit = Math.min(CONTACT_FILL_PER_RUN, Math.max(0, callsLeft));
+  if (limit <= 0) return { calls: 0 };
+  const due = await sql`
+    select id, procore_bid_board_id from bids
+    where stage in ('estimating', 'bid_submitted', 'accepted', 'in_progress', 'delayed') and source_archived = false
+      and procore_bid_board_id is not null
+      and (procore_contact_state is null or procore_checked_at is null or procore_checked_at < now() - interval '7 days')
+    order by procore_checked_at nulls first limit ${limit}`;
+  let calls = 0, backoff = null;
+  for (const b of due) {
+    const r = await readOneBid(env, b.procore_bid_board_id);
+    calls++;
+    if (!r.ok) { if (r.stopped === "rate_limited") backoff = r.backoff_until || new Date(Date.now() + 15 * 60000).toISOString(); break; }
+    await saveBidContact(sql, b.id, r.rec);
+  }
+  return { calls, backoff_until: backoff };
+}
+const OPEN_REFRESH_TTL_MS = 10 * 60 * 1000;
+const OPEN_REFRESH_HOURLY_CAP = 100;
+async function handleBidProcoreRefresh(bidId, sql, env, user) {
+  const [bid] = await sql`select * from bids where id = ${bidId}`;
+  if (!bid) return json({ error: "bid_not_found" }, 404);
+  const denied = await bidAccess(sql, user, bid);
+  if (denied) return denied;
+  const skip = (reason, extra = {}) => json({ checked: false, reason, ...extra });
+  if (!bid.procore_bid_board_id) return skip("no_procore_record");
+  if (bid.source_archived || ["complete", "lost", "no_bid"].includes(bid.stage)) return skip("closed");
+  if (bid.procore_checked_at && Date.now() - new Date(bid.procore_checked_at).getTime() < OPEN_REFRESH_TTL_MS) return skip("recent", { checked_at: bid.procore_checked_at });
+  if (!procoreConfigured(env).ok) return skip("not_configured");
+  const st = await bbState(sql);
+  if (st.backoff_until && new Date(st.backoff_until) > new Date()) return skip("busy");
+  const hourKey = new Date().toISOString().slice(0, 13);
+  const opens = st.opens?.key === hourKey ? st.opens.n : 0;
+  if (opens >= OPEN_REFRESH_HOURLY_CAP) return skip("busy");
+  if ((st.hour?.key === hourKey ? st.hour.calls : 0) >= BB_HOURLY_CALL_CAP) return skip("busy");
+
+  const read = await readOneBid(env, bid.procore_bid_board_id);
+  const next = { ...st, opens: { key: hourKey, n: opens + 1 }, hour: { key: hourKey, calls: (st.hour?.key === hourKey ? st.hour.calls : 0) + 1 } };
+  if (read.stopped === "rate_limited") next.backoff_until = read.backoff_until || new Date(Date.now() + 15 * 60000).toISOString();
+  await kvSet(sql, BB_KEY, next);
+  if (!read.ok) return skip(read.stopped === "rate_limited" ? "busy" : "procore_error");
+  const rec = await reconcileBoardRows(sql, [toRow(read.rec)]);
+  await saveBidContact(sql, bidId, read.rec);
+  return json({ checked: true, changed: rec.updated > 0 || rec.attached > 0, checked_at: new Date().toISOString() });
+}
+
+// ---------------------------------------------------------------------------
+// "Would move" preview (Ben, 2026-12-15): bids that look old enough for the next bucket. Preview ONLY: nothing is
+// moved and no Procore calls are made (it works from what the scans already saved). Proposed rule, to be confirmed:
+// The clock starts at submission: day 30 Submitted (30 days) to Active (30-60), day 60 to Active (60-90+), day 120 to
+// On Hold (120 days+), where a bid stays until someone moves it by hand (Ben, 2026-12-15). A bid's age is days since its submitted date when CRM has one, otherwise since
+// its bid due date (the quote normally goes out by then), otherwise how long Procore says it has been in its
+// current bucket. The last is the weakest: most open bids entered their bucket only ~27 days ago, when estimating
+// re-sorted the board on 2026-11-18.
+// ---------------------------------------------------------------------------
+const AGING_RULES = {
+  estimating: { to: "bid_submitted", since_submitted: 30, in_bucket: 30 },
+  bid_submitted: { to: "accepted", since_submitted: 60, in_bucket: 30 },
+  accepted: { to: "in_progress", since_submitted: 120, in_bucket: 60 },
+};
+async function handleAgingPreview(sql, user) {
+  if (!canMoveStages(user)) return forbidden("Only estimators and admins can see this.");
+  const rows = await sql`
+    select b.id, b.project_name, b.stage, b.submitted_date, b.bid_due_date, b.procore_status_changed_at, c.name as company_name
+    from bids b left join companies c on c.id = b.company_id
+    where b.stage in ('estimating', 'bid_submitted', 'accepted') and b.source_archived = false and b.procore_bid_board_id is not null`;
+  const day = 86400000;
+  const now = Date.now();
+  const items = [];
+  let unknownAge = 0;
+  for (const b of rows) {
+    const rule = AGING_RULES[b.stage];
+    let basis = null, days = null, due = false;
+    const dueDay = b.bid_due_date && new Date(b.bid_due_date).getTime() < now ? new Date(b.bid_due_date).getTime() : null;
+    if (b.submitted_date) { basis = "since submitted"; days = Math.floor((now - new Date(b.submitted_date).getTime()) / day); due = days >= rule.since_submitted; }
+    else if (dueDay) { basis = "since the bid due date"; days = Math.floor((now - dueDay) / day); due = days >= rule.since_submitted; }
+    else if (b.procore_status_changed_at) { basis = "in this bucket"; days = Math.floor((now - new Date(b.procore_status_changed_at).getTime()) / day); due = days >= rule.in_bucket; }
+    else { unknownAge++; continue; }
+    if (!due) continue;
+    // A bid whose real age is known goes straight to the bucket that age belongs in (not one step a night).
+    let to = rule.to;
+    if (basis !== "in this bucket") {
+      const order = ["estimating", "bid_submitted", "accepted", "in_progress"];
+      const target = days >= 120 ? "in_progress" : days >= 60 ? "accepted" : "bid_submitted";
+      if (order.indexOf(target) > order.indexOf(b.stage)) to = target;
+    }
+    items.push({ id: b.id, project_name: b.project_name, company_name: b.company_name, from: b.stage, to, basis, days });
+  }
+  items.sort((x, y) => y.days - x.days);
+  return json({ items, checked: rows.length, unknown_age: unknownAge, rule: AGING_RULES, preview_only: true });
+}
+
 async function handleFollowupDateSet(bidId, request, sql, user) {
   const body = await parseBody(request);
   const [bid] = await sql`select id, owner_username, estimator_username, next_action_date, stage from bids where id = ${bidId}`;
@@ -3282,12 +3398,15 @@ async function reconcileBoardRows(sql, rows, { dry = false, importNew = false } 
     const boardId = String(row.id);
     let bid = byBoardId.get(boardId);
 
-    if (!bid && !row.archived && row.name && row.customer_name) {
-      const idx = unattached.findIndex(
-        (u) =>
-          (u.project_name || "").trim().toLowerCase() === row.name.trim().toLowerCase() &&
-          (u.company_name || "").trim().toLowerCase() === row.customer_name.trim().toLowerCase()
-      );
+    // A bid that reached the board without its id ever coming back to CRM (the Power Automate flow often makes it with
+    // no customer on it, so the old project-and-customer match never fired). Match on the project name alone, ignoring
+    // case, spacing and punctuation; if several RFQ bids share the name, the customer must also match. Only an
+    // unambiguous match is used, and archived board records are left for a person to look at.
+    if (!bid && !row.archived && row.name) {
+      const key = nsNorm(row.name);
+      let idxs = key ? unattached.map((u, i) => (nsNorm(u.project_name) === key ? i : -1)).filter((i) => i !== -1) : [];
+      if (idxs.length > 1 && row.customer_name) idxs = idxs.filter((i) => nsNorm(unattached[i].company_name) === nsNorm(row.customer_name));
+      const idx = idxs.length === 1 ? idxs[0] : -1;
       if (idx !== -1) {
         if (dry) bid = { ...unattached[idx], procore_bid_board_id: boardId };
         else [bid] = await sql`update bids set procore_bid_board_id = ${boardId}, updated_at = now() where id = ${unattached[idx].id} returning *`;
@@ -3364,6 +3483,16 @@ async function reconcileBoardRows(sql, rows, { dry = false, importNew = false } 
     let i = 1;
     for (const [cid, pc] of companyPcIds) { vals.push("($" + (i++) + "::uuid, $" + (i++) + "::bigint)"); params.push(cid, pc); }
     await sql.query("update companies c set procore_vendor_id = v.pc, updated_at = now() from (values " + vals.join(", ") + ") as v(cid, pc) where c.id = v.cid and c.procore_vendor_id is null", params);
+  }
+  // When each open bid entered its current bucket (Procore's last_status_change), in one bulk write.
+  if (!dry) {
+    const open = rows.filter((r) => r.status_changed_at && !r.archived && ["TO_DO", "ESTIMATING", "BID_SUBMITTED", "ACCEPTED", "IN_PROGRESS", "DELAYED"].includes(String(r.status || "").toUpperCase()));
+    if (open.length) {
+      const vals = []; const params = []; let i = 1;
+      for (const r of open) { vals.push("($" + (i++) + "::text, $" + (i++) + "::timestamptz, $" + (i++) + "::timestamptz)"); params.push(r.id, r.status_changed_at, r.due_date || null); }
+      // Also fills in the bid due date from Procore when CRM has none (never overwrites one someone typed).
+      await sql.query("update bids b set procore_status_changed_at = v.d, bid_due_date = coalesce(b.bid_due_date, v.due::date) from (values " + vals.join(", ") + ") as v(pid, d, due) where b.procore_bid_board_id = v.pid and (b.procore_status_changed_at is distinct from v.d or (b.bid_due_date is null and v.due is not null))", params);
+    }
   }
   // Bids imported from the board in the last few days were stamped with the import time; Procore's own created date is
   // the right one (the pipeline's "created in this period" and the follow-up wording both use it).
@@ -3921,6 +4050,34 @@ SELF_MIGRATIONS.push({
   ],
 });
 SELF_MIGRATIONS.push({
+  // When CRM last checked a bid against Procore (refresh on open), and when Procore says it entered its current
+  // bucket (the age the overnight "would move" preview works from).
+  id: "034_bids_procore_checked_and_status_changed",
+  statements: [
+    `alter table bids add column if not exists procore_checked_at timestamptz`,
+    `alter table bids add column if not exists procore_status_changed_at timestamptz`,
+  ],
+});
+SELF_MIGRATIONS.push({
+  // The bid's primary contact as Procore has it (Ben, 2026-12-15): state is 'ok' (a person in the directory),
+  // 'not_in_directory' (typed in, no directory id) or 'missing' (none). Follow-ups need someone to write to.
+  id: "035_bids_procore_primary_contact",
+  statements: [
+    `alter table bids add column if not exists procore_contact_state text`,
+    `alter table bids add column if not exists procore_contact_name text`,
+    `alter table bids add column if not exists procore_contact_email text`,
+    `alter table bids add column if not exists procore_contact_phone text`,
+  ],
+});
+SELF_MIGRATIONS.push({
+  // The Bid Board LIST never carries the primary contact (only a single-bid read does), so the first version of the
+  // contact check wrongly marked every bid "missing". Clear those; the contact fill below re-checks them properly.
+  id: "036_reset_procore_contact_state",
+  statements: [
+    `update bids set procore_contact_state = null where procore_contact_state = 'missing' and procore_contact_email is null and procore_contact_name is null`,
+  ],
+});
+SELF_MIGRATIONS.push({
   // Whether the CLIENT has awarded the project (Ben, 2026-12-15): unknown, no_decision, awarded, not_awarded.
   id: "033_bids_client_award_status",
   statements: [`alter table bids add column if not exists client_award_status text not null default 'unknown' check (client_award_status in ('unknown', 'no_decision', 'awarded', 'not_awarded'))`],
@@ -4387,19 +4544,53 @@ export async function runBidBoardSync(env, sql, { mode = "auto", dry = false } =
   }
   const rec = await reconcileBoardRows(sql, rows, { dry, importNew: Boolean(st.import_new) });
 
+  let fill = { calls: 0 };
+  if (!dry && !read.stopped) fill = await fillBidContacts(env, sql, Math.min(CONTACT_FILL_PER_RUN, BB_HOURLY_CALL_CAP - used - read.calls));
   const last = {
-    at: now.toISOString(), mode: full ? "full" : "regular", dry, calls: read.calls, pages_read: read.byPage.size,
+    at: now.toISOString(), mode: full ? "full" : "regular", dry, calls: read.calls + fill.calls, contact_calls: fill.calls, pages_read: read.byPage.size,
     records, active_records: active, stopped: read.stopped, complete: Boolean(full ? read.ended && !read.stopped : !read.stopped),
     reconcile: rec,
   };
   await kvSet(sql, BB_KEY, {
     ...st, pages,
     last_full_at: full && read.ended && !read.stopped ? now.toISOString() : st.last_full_at,
-    backoff_until: read.backoff_until || null,
+    backoff_until: read.backoff_until || fill.backoff_until || null,
     last_run: last,
-    hour: { key: hourKey, calls: used + read.calls },
+    hour: { key: hourKey, calls: used + read.calls + fill.calls },
   });
   return { ok: !read.stopped, ...last, backoff_until: read.backoff_until || null };
+}
+
+// Read-only look at the RFQ bids that never got a Procore id (Ben, 2026-12-15): is each one on the Bid Board under
+// the same project name? One full read of the board (~53 calls), nothing written.
+async function rfqMatchReport(env, sql) {
+  const st = await bbState(sql);
+  if (st.backoff_until && new Date(st.backoff_until) > new Date()) return { ok: false, skipped: "backoff", backoff_until: st.backoff_until };
+  const read = await readBoardPages(env, { tailFrom: 1, maxCalls: 100 });
+  const hourKey = new Date().toISOString().slice(0, 13);
+  await kvSet(sql, BB_KEY, { ...st, hour: { key: hourKey, calls: (st.hour?.key === hourKey ? st.hour.calls : 0) + read.calls }, backoff_until: read.backoff_until || st.backoff_until || null });
+  if (read.stopped || !read.ended) return { ok: false, stopped: read.stopped || "incomplete", calls: read.calls };
+  const rows = [];
+  for (const recs of read.byPage.values()) for (const rec of recs) rows.push(toRow(rec));
+  const byName = new Map();
+  for (const r of rows) { const k = nsNorm(r.name || ""); if (!k) continue; if (!byName.has(k)) byName.set(k, []); byName.get(k).push(r); }
+  const rfq = await sql`select b.id, b.project_name, b.rfq_ref, b.created_at, c.name as company_name from bids b left join companies c on c.id = b.company_id where b.stage = 'rfq' and b.procore_bid_board_id is null`;
+  const linkedIds = new Set((await sql`select procore_bid_board_id from bids where procore_bid_board_id is not null`).map((r) => r.procore_bid_board_id));
+  const out = { exact_company_and_name: 0, name_only_one_match: 0, name_only_several: 0, none: 0, match_already_belongs_to_another_crm_bid: 0, matched_status: {}, matched_archived: 0, samples: { matched: [], none: [] } };
+  for (const b of rfq) {
+    const hits = byName.get(nsNorm(b.project_name || "")) || [];
+    if (!hits.length) { out.none++; if (out.samples.none.length < 8) out.samples.none.push({ name: b.project_name.slice(0, 70), company: b.company_name, created: String(b.created_at).slice(0, 10) }); continue; }
+    const exact = hits.filter((h) => nsNorm(h.customer_name || "") === nsNorm(b.company_name || ""));
+    if (exact.length === 1) out.exact_company_and_name++;
+    else if (hits.length === 1) out.name_only_one_match++;
+    else out.name_only_several++;
+    const h = (exact.length === 1 ? exact : hits)[0];
+    out.matched_status[h.status] = (out.matched_status[h.status] || 0) + 1;
+    if (h.archived) out.matched_archived++;
+    if (linkedIds.has(h.id)) out.match_already_belongs_to_another_crm_bid++;
+    if (out.samples.matched.length < 6) out.samples.matched.push({ crm: b.project_name.slice(0, 60), crm_company: b.company_name, procore_customer: h.customer_name, status: h.status, archived: h.archived });
+  }
+  return { ok: true, calls: read.calls, rfq_without_board_id: rfq.length, board_records: rows.length, ...out };
 }
 
 async function bidBoardCron(env) {
@@ -4711,6 +4902,8 @@ async function handleRequest(request, env) {
         if (isUuid(parts[1]) && parts[2] === "emails" && request.method === "GET") return withRefresh(await handleEmailsList(parts[1], sql, auth.user));
         if (isUuid(parts[1]) && parts[2] === "emails" && request.method === "POST") return withRefresh(await handleEmailCreate(parts[1], request, sql, auth.user));
         if (isUuid(parts[1]) && parts[2] === "emails" && isUuid(parts[3]) && request.method === "DELETE") return withRefresh(await handleEmailDelete(parts[1], parts[3], sql, auth.user));
+        if (parts[1] === "aging-preview" && request.method === "GET") return withRefresh(await handleAgingPreview(sql, auth.user));
+        if (isUuid(parts[1]) && parts[2] === "refresh-from-procore" && request.method === "POST") return withRefresh(await handleBidProcoreRefresh(parts[1], sql, env, auth.user));
         if (isUuid(parts[1]) && parts[2] === "award-status" && request.method === "POST") return withRefresh(await handleAwardStatus(parts[1], request, sql, env, auth.user));
         if (isUuid(parts[1]) && parts[2] === "followup-date" && request.method === "POST") return withRefresh(await handleFollowupDateSet(parts[1], request, sql, auth.user));
         if (isUuid(parts[1]) && parts[2] === "refresh-contacts" && request.method === "POST") return withRefresh(await handleRefreshContacts(parts[1], request, env, sql, auth.user));
@@ -4738,6 +4931,10 @@ async function handleRequest(request, env) {
         if (!isCrmAdmin(auth.user)) return withRefresh(forbidden("Admin access required."));
         const events = await sql`select id, received_at, resource_name, event_type, resource_id, payload from procore_webhook_events order by id desc limit 30`;
         return withRefresh(json({ hook: await procoreWebhookStatus(env), events }));
+      }
+      if (url.pathname === "/admin/rfq-match" && request.method === "GET") {
+        if (!isCrmAdmin(auth.user)) return withRefresh(forbidden("Admin access required."));
+        return withRefresh(json(await rfqMatchReport(env, sql)));
       }
       if (url.pathname === "/admin/procore-bid" && request.method === "GET") {
         if (!isCrmAdmin(auth.user)) return withRefresh(forbidden("Admin access required."));

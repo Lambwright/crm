@@ -138,6 +138,8 @@ export const api = {
   // An owner moves a bid's follow-up date because the client asked (a reason is required)
   // The owner's answer to "is this client answering you?", optionally asking a colleague to try
   answerChase: (bidId, body) => request(`/bids/${bidId}/chase`, { method: "POST", body }),
+  refreshFromProcore: (bidId) => request(`/bids/${bidId}/refresh-from-procore`, { method: "POST" }),
+  agingPreview: () => request(`/bids/aging-preview`),
   setAwardStatus: (bidId, status) => request(`/bids/${bidId}/award-status`, { method: "POST", body: { status } }),
   einbauNotAwarded: (bidId, reason) => request(`/bids/${bidId}/award-status`, { method: "POST", body: { action: "einbau_not_awarded", reason } }),
   setBidPriority: (bidId, flag) => request(`/bids/${bidId}/priority`, { method: "POST", body: { priority_bid: flag } }),

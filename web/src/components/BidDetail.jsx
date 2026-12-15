@@ -53,7 +53,7 @@ export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, 
       setData(d);
       // The bid's own contact is the natural recipient: fill it in unless
       // someone already typed one (or the Follow-ups page pre-filled it).
-      const email = d.bid.contact_email;
+      const email = d.bid.contact_email || d.bid.procore_contact_email;
       if (email) setEmailDraft((cur) => (cur.to_addresses ? cur : { ...cur, to_addresses: email }));
     }).catch((e) => setError(e.message));
   }
@@ -82,9 +82,18 @@ export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, 
     try { setProcoreContacts(await api.refreshContacts(id, force)); } catch (e) { setProcoreContacts({ error: e.message, contacts: null }); } finally { setRefreshingContacts(false); }
   }
 
+  // Opening a bid checks just that bid against Procore (the server limits it: once per bid per 10 minutes, no button).
+  const [checkedAt, setCheckedAt] = useState(null);
+  function refreshFromProcore() {
+    api.refreshFromProcore(id).then((r) => {
+      if (r.checked) { setCheckedAt(r.checked_at); if (r.changed) { load(); onChanged?.(); } }
+      else if (r.reason === "recent" && r.checked_at) setCheckedAt(r.checked_at);
+    }).catch(() => {});
+  }
   useEffect(() => {
     loadProcoreContacts(false);
     load();
+    refreshFromProcore();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
 
@@ -357,6 +366,7 @@ export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, 
               ↗ View in Procore
             </a>
           )}
+          {checkedAt && <span style={{ fontSize: 11, color: "var(--text-tertiary)" }}>✓ checked with Procore {Math.max(0, Math.round((Date.now() - new Date(checkedAt).getTime()) / 60000)) < 1 ? "just now" : `${Math.round((Date.now() - new Date(checkedAt).getTime()) / 60000)} min ago`}</span>}
         </div>
         {bid.company_unlinked && (
           <div className="notification-banner" style={{ marginBottom: 12 }}>
@@ -409,6 +419,21 @@ export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, 
         {!quoted && <div className="field-help" style={{ marginBottom: 12 }}>Nothing to follow up yet: this bid hasn't been quoted. Follow-ups start once the quote is out.</div>}
 
         {shownTab === "followup" && (<>
+        {bid.procore_contact_state === "missing" && !closed && (
+          <div className="notification-banner" style={{ marginBottom: 12 }}>
+            <span>⚠ This bid has no primary contact in Procore, so there is no one to send the follow-up to. Add one on the Procore Bid Board.</span>
+          </div>
+        )}
+        {bid.procore_contact_state === "not_in_directory" && !closed && (
+          <div className="notification-banner" style={{ marginBottom: 12 }}>
+            <span>⚠ The primary contact on this bid ({bid.procore_contact_name || bid.procore_contact_email}) was typed in and isn't a person in the Procore directory. Pick or add the real contact on the Bid Board.</span>
+          </div>
+        )}
+        {bid.procore_contact_state && bid.procore_contact_state !== "missing" && (
+          <div className="field-help" style={{ marginBottom: 8 }}>
+            Primary contact: {[bid.procore_contact_name, bid.procore_contact_email, bid.procore_contact_phone].filter(Boolean).join(" · ")}
+          </div>
+        )}
         <div className="card" style={{ marginBottom: 14 }}>
           <div className="kv-grid">
             <div className="kv"><span className="kv-label">Owner</span><span className="kv-value">{assignSelect("owner_username", bid.owner_username)}</span></div>

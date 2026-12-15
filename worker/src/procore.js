@@ -83,7 +83,9 @@ export async function procoreCheck(env) {
     const rec = one.data?.data || one.data;
     single = { ok: one.ok, http_status: one.status, status_matches_list: one.ok ? (rec?.status === open.status) : null, has_updated_at: one.ok ? Boolean(rec && (rec.updated_at || rec.updatedAt)) : null };
   }
-  return { ok: true, records_on_page: rows.length, asked_for: 100, archived_on_page: archived, statuses_on_page: statuses, single_read: single, rate: r.rate };
+  const withPrimaryField = rows.filter((x) => x && typeof x === 'object' && 'primary_contact' in x).length;
+  const withPrimaryValue = rows.filter((x) => x && x.primary_contact).length;
+  return { ok: true, records_on_page: rows.length, asked_for: 100, archived_on_page: archived, statuses_on_page: statuses, list_has_primary_contact_field: withPrimaryField, list_primary_contact_filled: withPrimaryValue, single_read: single, rate: r.rate };
 }
 
 // ---------------------------------------------------------------------------
@@ -190,9 +192,12 @@ export async function procoreBidShape(env, id) {
   const rec = r.data?.data || r.data || {};
   const scalars = {};
   for (const [k, v] of Object.entries(rec)) if (v == null || ["string", "number", "boolean"].includes(typeof v)) scalars[k] = typeof v === "string" ? v.slice(0, 80) : v;
+  // The primary contact: what shape it comes in (key names, and whether it has an id), never the person's details.
+  const pc = rec.primary_contact;
+  const primary_contact_shape = pc && typeof pc === "object" ? { keys: Object.keys(pc), id: pc.id ?? null, id_type: typeof pc.id } : pc === null || pc === undefined ? null : { scalar_type: typeof pc, value: typeof pc === "string" ? pc.slice(0, 6) + "…" : pc };
   const objects = {};
   for (const [k, v] of Object.entries(rec)) if (v && typeof v === "object" && !/contact|email|phone|user/i.test(k)) objects[k] = Array.isArray(v) ? `[array of ${v.length}]` : Object.fromEntries(Object.entries(v).filter(([, x]) => x == null || ["string", "number", "boolean"].includes(typeof x)).map(([a, x]) => [a, typeof x === "string" ? x.slice(0, 80) : x]));
-  return { ok: true, scalars, objects, rate: r.rate };
+  return { ok: true, scalars, objects, primary_contact_shape, rate: r.rate };
 }
 
 // ---------------------------------------------------------------------------
