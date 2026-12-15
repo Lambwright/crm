@@ -196,13 +196,11 @@ export async function procoreBidShape(env, id) {
 }
 
 // ---------------------------------------------------------------------------
-// WRITE TEST (Ben, 2026-12-15): change one Bid Board bid's status, to learn how Procore wants it done.
-// Only bid ids on this list can be written, and only by an admin through /admin/procore-bid-status.
-// The real "CRM moves a bid" feature is separate and will replace this.
+// Writing a bid's status to the Procore Bid Board (tested 2026-12-15 on a copy bid, every bucket).
+// One PATCH of {status} sent as application/merge-patch+json. Every bucket works except INVITATION, which
+// Procore refuses through the API ("Unable to set Status ... to Invitation with API call"). Never retried:
+// a refused or failed call changes nothing, so the caller must leave CRM as it was.
 // ---------------------------------------------------------------------------
-export const WRITE_TEST_BID_IDS = ["562949956361790"];
-export const BID_STATUSES = ["INVITATION", "TO_DO", "ESTIMATING", "BID_SUBMITTED", "ACCEPTED", "IN_PROGRESS", "DELAYED", "COMPLETE", "LOST"];
-
 export async function procoreSend(env, method, path, body, { version = "v2.0", contentType = "application/merge-patch+json" } = {}) {
   const url = `${env.PROCORE_API_BASE}/rest/${version}${path}`;
   const send = async (token) => fetch(url, {
@@ -218,23 +216,4 @@ export async function procoreSend(env, method, path, body, { version = "v2.0", c
   return { ok: res.ok, status: res.status, data, rate: { limit: res.headers.get("x-rate-limit-limit"), remaining: res.headers.get("x-rate-limit-remaining"), reset: res.headers.get("x-rate-limit-reset") } };
 }
 
-// Reads the bid, writes the new status, reads it back. One call each, so 3 in all. Stops at the first thing that isn't right.
-export async function procoreStatusWriteTest(env, id, status, contentType) {
-  if (!WRITE_TEST_BID_IDS.includes(String(id))) return { ok: false, error: "That bid isn't on the write-test list." };
-  if (!BID_STATUSES.includes(status)) return { ok: false, error: "Unknown status." };
-  const path = `${BID_BOARD_PATH(env)}/${id}`;
-  const before = await procoreGet(env, path, { version: "v2.0" });
-  if (!before.ok) return { ok: false, stage: "read_before", http_status: before.status };
-  const b = before.data?.data || before.data;
-  const out = { ok: false, before: { status: b?.status, archived: b?.archived, last_status_change: b?.last_status_change } };
-  if (b?.status === status) return { ...out, ok: true, note: "Already in that status; nothing written." };
-  const w = await procoreSend(env, "PATCH", path, { status }, { contentType });
-  out.write = { http_status: w.status, content_type_sent: contentType || "application/merge-patch+json", response: w.ok ? undefined : JSON.stringify(w.data).slice(0, 400) };
-  if (!w.ok) return out;
-  const after = await procoreGet(env, path, { version: "v2.0" });
-  const a = after.data?.data || after.data;
-  out.after = { status: a?.status, archived: a?.archived, last_status_change: a?.last_status_change };
-  out.ok = a?.status === status;
-  out.rate = after.rate;
-  return out;
-}
+export const procoreWriteStatus = (env, boardId, statusCode) => procoreSend(env, "PATCH", `${BID_BOARD_PATH(env)}/${encodeURIComponent(boardId)}`, { status: statusCode });

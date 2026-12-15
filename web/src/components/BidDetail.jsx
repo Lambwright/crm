@@ -4,7 +4,7 @@ import Loading from "./Loading.jsx";
 import ProcoreContacts from "./ProcoreContacts.jsx";
 import ScoutRecord from "./ScoutRecord.jsx";
 import { buildFollowUpDraft, variantCount } from "../followupTemplates.js";
-import { HANDOFF_STATUS_LABELS, STAGE_LABELS, STAGE_MOVES_ENABLED, STAGE_ORDER, STAGE_REQUIREMENTS } from "../stages.js";
+import { HANDOFF_STATUS_LABELS, NOT_PROCORE_BUCKETS, STAGE_LABELS, STAGE_MOVES_ENABLED, STAGE_ORDER, STAGE_REQUIREMENTS } from "../stages.js";
 
 const CONTACT_LABEL = { call: "Phone call", meeting: "In person", text: "Text / chat", other: "Other contact" };
 const CONTACT_ICON = { call: "📞", meeting: "🤝", text: "💬", other: "•" };
@@ -256,7 +256,7 @@ export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, 
       onChanged?.();
     } catch (e) {
       if (e.data?.missing) setStageError(`Missing: ${e.data.missing.join(", ")}`);
-      else setStageError(e.message);
+      else setStageError(e.data?.detail || e.message);
     } finally {
       setBusy(false);
     }
@@ -341,10 +341,10 @@ export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, 
               title="Click to move this bid to another stage"
               onChange={(e) => { setToStage(e.target.value === bid.stage ? "" : e.target.value); setStageFields({}); setStageError(null); }}
             >
-              {STAGE_ORDER.map((s) => <option key={s} value={s}>{STAGE_LABELS[s]}</option>)}
+              {STAGE_ORDER.filter((s) => s === bid.stage || !bid.procore_bid_board_id || !NOT_PROCORE_BUCKETS.includes(s)).map((s) => <option key={s} value={s}>{STAGE_LABELS[s]}</option>)}
             </select>
           ) : (
-            <span className="stage-select" style={{ cursor: "default" }} title="Read-only here for now: change the stage on the Procore Bid Board and CRM picks it up within the hour.">{STAGE_LABELS[bid.stage]}</span>
+            <span className="stage-select" style={{ cursor: "default" }} title="Only estimators and admins can move a bid between stages.">{STAGE_LABELS[bid.stage]}</span>
           )}
         </div>
         {canMove && toStage && toStage !== bid.stage && (
@@ -365,7 +365,7 @@ export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, 
               </div>
             )}
             <div style={{ display: "flex", gap: 8 }}>
-              <button className="btn btn-accent btn-sm" onClick={handleMoveStage} disabled={busy}>Move to {STAGE_LABELS[toStage]}</button>
+              <button className="btn btn-accent btn-sm" onClick={handleMoveStage} disabled={busy}>{busy ? "Moving in Procore…" : `Move to ${STAGE_LABELS[toStage]}`}</button>
               <button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => { setToStage(""); setStageFields({}); setStageError(null); }}>Cancel</button>
             </div>
           </div>

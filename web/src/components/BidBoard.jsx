@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api } from "../api.js";
-import { BOARD_STAGES, STAGE_LABELS, STAGE_MOVES_ENABLED, STAGE_REQUIREMENTS } from "../stages.js";
+import { BOARD_STAGES, NOT_PROCORE_BUCKETS, STAGE_LABELS, STAGE_MOVES_ENABLED, STAGE_REQUIREMENTS } from "../stages.js";
 import BidDetail from "./BidDetail.jsx";
 
 // A follow-up date is a plain calendar day (no time), shown like "Dec 9". The server sends it as a
@@ -72,6 +72,10 @@ export default function BidBoard({ user, access, assignableUsers = [], onNotific
     if (!bidId || !canMove) return;
     const bid = bids.find((b) => b.id === bidId);
     if (!bid || bid.stage === toStage) return;
+    if (bid.procore_bid_board_id && NOT_PROCORE_BUCKETS.includes(toStage)) {
+      setError(toStage === "invitation" ? "Procore doesn't let a bid be moved into Invitation." : `${STAGE_LABELS[toStage]} isn't a Procore bucket, so a bid on the Bid Board can't be moved there.`);
+      return;
+    }
 
     const reqs = STAGE_REQUIREMENTS[toStage] || [];
     if (reqs.length > 0) {
@@ -81,10 +85,11 @@ export default function BidBoard({ user, access, assignableUsers = [], onNotific
       return;
     }
     try {
+      setError(null);
       await api.moveBidStage(bidId, toStage, {});
       load();
     } catch (e) {
-      setError(e.message);
+      setError(e.data?.detail || e.message);
     }
   }
 

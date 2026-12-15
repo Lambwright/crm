@@ -11,9 +11,10 @@
 // below; it's an attribute of `complete` bids, not something a bid moves
 // through the way Procore's own statuses are.
 
-// A stage move made in CRM only changes CRM, and the next Bid Board sync puts it back (Procore is the source of
-// truth). Moves stay switched off until CRM can write the stage to Procore first (Ben, 2026-12-15).
-export const STAGE_MOVES_ENABLED = false;
+// A stage move on a Procore Bid Board bid is made in Procore first (the worker does it) and recorded in CRM only if
+// Procore accepts. Procore refuses moves INTO Invitation, and RFQ / No Bid aren't Procore buckets at all.
+export const STAGE_MOVES_ENABLED = true;
+export const NOT_PROCORE_BUCKETS = ["invitation", "rfq", "no_bid"];
 
 export const STAGE_ORDER = [
   "rfq", "invitation", "to_do", "estimating", "bid_submitted", "accepted",

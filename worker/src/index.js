@@ -56,7 +56,7 @@
 import { neon } from "@neondatabase/serverless";
 import { readBoardPages, toRow, isActiveRecord } from "./bidboard-sync.js";
 import { procoreConfigured } from "./procore.js";
-import { procoreBidShape, procoreStatusWriteTest } from "./procore.js";
+import { procoreBidShape, procoreWriteStatus } from "./procore.js";
 import { procoreCheck, procoreWebhookRemove, procoreWebhookSetup, procoreWebhookStatus } from "./procore.js";
 
 // ---------------------------------------------------------------------------
@@ -2544,6 +2544,49 @@ async function handleBidPatch(id, request, sql, env, user) {
   return json({ bid });
 }
 
+// Not Procore buckets: Invitation (Procore only makes those from its invitation flow and refuses the API), and the
+// CRM-only RFQ and No Bid. A bid on the Bid Board can't be moved into them from here.
+const NOT_PROCORE_WRITABLE = ["invitation", "rfq", "no_bid"];
+
+// Writes a stage move to the Procore Bid Board. Returns { response } when the move must stop (nothing has changed
+// anywhere), or { statusCode } (null for a CRM-only bid) when CRM may go ahead and record it.
+async function writeStageToProcore(env, sql, bid, toStage) {
+  if (!bid.procore_bid_board_id || toStage === bid.stage) return { statusCode: null };
+  if (NOT_PROCORE_WRITABLE.includes(toStage)) {
+    const why = toStage === "invitation"
+      ? "Procore only creates Invitation bids from its own invitation flow; it won't let a bid be moved into Invitation."
+      : toStage === "no_bid"
+        ? "No Bid isn't a Procore bucket. Use Lost for a bid you aren't pursuing."
+        : "RFQ isn't a Procore bucket.";
+    return { response: json({ error: "not_a_procore_bucket", detail: why }, 422) };
+  }
+  const cfg = procoreConfigured(env);
+  if (!cfg.ok) return { response: json({ error: "procore_not_configured", detail: "CRM can't reach Procore right now, so the bid was not moved." }, 503) };
+  const st = await bbState(sql);
+  if (st.backoff_until && new Date(st.backoff_until) > new Date()) {
+    return { response: json({ error: "procore_busy", detail: "Procore has asked CRM to slow down. Try again in a few minutes; the bid was not moved." }, 503) };
+  }
+  let w;
+  try { w = await procoreWriteStatus(env, bid.procore_bid_board_id, toStage.toUpperCase()); }
+  catch (e) { return { response: json({ error: "procore_unreachable", detail: "Couldn't reach Procore, so the bid was not moved." }, 502) }; }
+  // Count it against this hour's allowance.
+  const hourKey = new Date().toISOString().slice(0, 13);
+  const calls = (st.hour?.key === hourKey ? st.hour.calls : 0) + 1;
+  const next = { ...st, hour: { key: hourKey, calls } };
+  if (w.status === 429) {
+    const reset = Number(w.rate.reset);
+    next.backoff_until = reset ? new Date(reset * 1000 + 5000).toISOString() : new Date(Date.now() + 15 * 60000).toISOString();
+    await kvSet(sql, BB_KEY, next);
+    return { response: json({ error: "procore_busy", detail: "Procore has asked CRM to slow down. Try again in a few minutes; the bid was not moved." }, 503) };
+  }
+  await kvSet(sql, BB_KEY, next);
+  if (!w.ok) {
+    const msg = (w.data && (w.data.message || w.data.details?.[0]?.message)) || `HTTP ${w.status}`;
+    return { response: json({ error: "procore_refused", detail: `Procore wouldn't make that move: ${String(msg).slice(0, 240)} The bid was not moved.` }, 422) };
+  }
+  return { statusCode: toStage.toUpperCase() };
+}
+
 async function handleBidStageChange(id, request, sql, env, user) {
   if (!canMoveStages(user)) return forbidden("Only estimators and admins can move bids between stages.");
   const body = await parseBody(request);
@@ -2568,6 +2611,11 @@ async function handleBidStageChange(id, request, sql, env, user) {
   );
   if (assignDenied) return assignDenied;
 
+  // Procore is the source of truth for a bid on its Bid Board, so the move is made THERE first. If Procore
+  // refuses or can't be reached, CRM changes nothing and the person is told why.
+  const write = await writeStageToProcore(env, sql, bid, to_stage);
+  if (write.response) return write.response;
+
   // Only auto-refresh the cadence date when the caller didn't explicitly set
   // one in this same call — a human picking a specific follow-up date always
   // wins over the generic default.
@@ -2578,6 +2626,7 @@ async function handleBidStageChange(id, request, sql, env, user) {
   const [updated] = await sql`
     update bids set
       stage = ${to_stage},
+      source_status = ${write.statusCode || bid.source_status},
       no_bid_reason = ${merged.no_bid_reason}, override_reason = ${merged.override_reason},
       owner_username = ${merged.owner_username}, estimator_username = ${merged.estimator_username},
       bid_due_date = ${merged.bid_due_date}, submitted_date = ${merged.submitted_date},
@@ -4616,11 +4665,6 @@ async function handleRequest(request, env) {
         if (!isCrmAdmin(auth.user)) return withRefresh(forbidden("Admin access required."));
         const events = await sql`select id, received_at, resource_name, event_type, resource_id, payload from procore_webhook_events order by id desc limit 30`;
         return withRefresh(json({ hook: await procoreWebhookStatus(env), events }));
-      }
-      if (url.pathname === "/admin/procore-bid-status" && request.method === "POST") {
-        if (!isCrmAdmin(auth.user)) return withRefresh(forbidden("Admin access required."));
-        const body = await parseBody(request);
-        return withRefresh(json(await procoreStatusWriteTest(env, String(body.id || ""), String(body.status || ""), body.content_type || undefined)));
       }
       if (url.pathname === "/admin/procore-bid" && request.method === "GET") {
         if (!isCrmAdmin(auth.user)) return withRefresh(forbidden("Admin access required."));
