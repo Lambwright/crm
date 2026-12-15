@@ -7,6 +7,7 @@ import { buildFollowUpDraft, variantCount } from "../followupTemplates.js";
 import { HANDOFF_STATUS_LABELS, NOT_PROCORE_BUCKETS, STAGE_LABELS, STAGE_MOVES_ENABLED, STAGE_ORDER, STAGE_REQUIREMENTS } from "../stages.js";
 
 const CONTACT_LABEL = { call: "Phone call", meeting: "In person", text: "Text / chat", other: "Other contact" };
+const AWARD_LABELS = { unknown: "Unknown", no_decision: "No decision", awarded: "Awarded", not_awarded: "Not awarded" };
 const CONTACT_ICON = { call: "📞", meeting: "🤝", text: "💬", other: "•" };
 
 export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, assignableUsers = [], initialToStage, autoHandoffOnComplete, can }) {
@@ -36,6 +37,9 @@ export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, 
   const [chaseHelp, setChaseHelp] = useState({ to: "", note: "" });
   // Moving the follow-up date because the client asked.
   const [dateOpen, setDateOpen] = useState(false);
+  // "Einbau not awarded": the reason is required.
+  const [enaOpen, setEnaOpen] = useState(false);
+  const [enaReason, setEnaReason] = useState("");
   const [dateDraft, setDateDraft] = useState({ date: "", reason: "" });
   // Which wording the follow-up draft is on (the "Different wording" button cycles it).
   const [variant, setVariant] = useState(() => Math.floor(Math.random() * 1000));
@@ -238,6 +242,37 @@ export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, 
     }
   }
 
+  // Client award status (Ben, 2026-12-15). "Not awarded" and "Einbau not awarded" move the bid to Lost in Procore and CRM.
+  async function handleAward(next) {
+    if (next === "not_awarded" && !window.confirm("Mark this bid Client not awarded?\n\nIt moves to Lost (CNA) in Procore and in CRM. It is not archived.")) return;
+    setBusy(true);
+    setStageError(null);
+    try {
+      await api.setAwardStatus(id, next);
+      load();
+      onChanged?.();
+    } catch (e) {
+      setStageError(e.data?.detail || e.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function handleEinbauNotAwarded() {
+    setBusy(true);
+    setStageError(null);
+    try {
+      await api.einbauNotAwarded(id, enaReason);
+      setEnaOpen(false);
+      setEnaReason("");
+      load();
+      onChanged?.();
+    } catch (e) {
+      setStageError(e.data?.detail || e.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleMoveStage() {
     if (!toStage) return;
     setBusy(true);
@@ -386,10 +421,40 @@ export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, 
                 )}
               </span>
             </div>
+            <div className="kv">
+              <span className="kv-label">Client award status</span>
+              <span className="kv-value">
+                {closed ? AWARD_LABELS[bid.client_award_status || "unknown"] : (
+                  <select value={bid.client_award_status || "unknown"} disabled={busy} onChange={(e) => handleAward(e.target.value)} style={{ fontSize: 12, padding: "2px 4px" }}>
+                    {Object.entries(AWARD_LABELS).map(([k, label]) => <option key={k} value={k}>{label}</option>)}
+                  </select>
+                )}
+              </span>
+            </div>
             {!closed && (
               <div className="kv"><span className="kv-label">Priority bid</span><span className="kv-value"><label style={{ display: "flex", gap: 6, alignItems: "center" }}><input type="checkbox" checked={Boolean(bid.priority_bid)} disabled={busy} onChange={togglePriority} /> flag by hand</label></span></div>
             )}
           </div>
+        {!closed && (
+          <div style={{ marginBottom: 10 }}>
+            {!enaOpen ? (
+              <button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => setEnaOpen(true)} title="The client awarded the project, but not to Einbau. Moves the bid to Lost (ENA).">Einbau not awarded</button>
+            ) : (
+              <div className="card" style={{ background: "var(--bg-page)" }}>
+                <div className="card-title">Einbau not awarded</div>
+                <div className="field-help" style={{ marginBottom: 8 }}>The client awarded the project, but not to Einbau. This moves the bid to Lost (ENA) in Procore and in CRM. It is not archived.</div>
+                <div className="field" style={{ marginBottom: 8 }}>
+                  <label>Why didn't Einbau get it? (required)</label>
+                  <textarea rows={3} value={enaReason} onChange={(e) => setEnaReason(e.target.value)} placeholder="e.g. Our price was higher; the client went with their usual contractor" />
+                </div>
+                <div style={{ display: "flex", gap: 8 }}>
+                  <button className="btn btn-accent btn-sm" disabled={busy || enaReason.trim().length < 3} onClick={handleEinbauNotAwarded}>{busy ? "Moving in Procore…" : "Mark Einbau not awarded"}</button>
+                  <button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => { setEnaOpen(false); setEnaReason(""); }}>Cancel</button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
         {dateOpen && (
           <div className="card" style={{ marginBottom: 12 }}>
             <div className="card-title">Move the follow-up date</div>

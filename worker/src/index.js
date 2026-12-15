@@ -565,10 +565,10 @@ async function getCrmSettings(sql) {
 // A priority bid (Ben, 2026-10-26): SCOUT scored it Tier A, or its client is a priority client, or
 // someone flagged this bid by hand. Priority bids are chased on the shorter cadence.
 function isPriorityBid(bid, companyHotLead) {
-  return Boolean(bid.priority_bid) || bid.scout_tier === "A" || Boolean(companyHotLead);
+  return Boolean(bid.priority_bid) || bid.client_award_status === "awarded" || bid.scout_tier === "A" || Boolean(companyHotLead);
 }
 async function bidPriority(sql, bid) {
-  if (bid.priority_bid || bid.scout_tier === "A") return true;
+  if (bid.priority_bid || bid.client_award_status === "awarded" || bid.scout_tier === "A") return true;
   if (!bid.company_id) return false;
   const [c] = await sql`select hot_lead, blacklisted from companies where id = ${bid.company_id}`;
   return Boolean(c && c.hot_lead && !c.blacklisted);
@@ -2006,7 +2006,7 @@ async function handleFollowupDashboard(env, sql, user) {
   const settings = await getCrmSettings(sql);
   const bids = await sql`
     select b.id, b.project_name, b.stage, b.owner_username, b.estimator_username, b.next_action_date, b.created_at,
-      b.chase_slowed, (b.priority_bid or b.scout_tier = 'A' or (coalesce(c.hot_lead, false) and not coalesce(c.blacklisted, false))) as priority,
+      b.chase_slowed, (b.priority_bid or b.client_award_status = 'awarded' or b.scout_tier = 'A' or (coalesce(c.hot_lead, false) and not coalesce(c.blacklisted, false))) as priority,
       (b.stage = 'estimating') as estimating_hold,
       c.name as company_name, c.region as company_region, c.province as company_province
     from bids b left join companies c on c.id = b.company_id
@@ -2485,6 +2485,7 @@ async function handleBidDetail(id, sql, user) {
   if (rows[0].scout_tier === "A") priorityReasons.push("SCOUT scored it Tier A");
   if (rows[0].company_hot_lead && !rows[0].company_blacklisted) priorityReasons.push("the client is a priority client");
   if (rows[0].priority_bid) priorityReasons.push("flagged as a priority bid");
+  if (rows[0].client_award_status === "awarded") priorityReasons.push("the client reports the project awarded");
   return json({
     bid: { ...rows[0], priority_reasons: priorityReasons },
     stage_history: history, emails, followup_events: followupEvents, help_requests: helpRequests,
@@ -3046,6 +3047,72 @@ async function handlePriorityToggle(bidId, request, sql, user) {
 // An owner moves a bid's follow-up date because the client asked (Ben, 2026-10-26). A reason is
 // required and every change is recorded with who made it, so repeated postponing is visible to the
 // follow-up manager.
+// The client's award status (Ben, 2026-12-15). Awarded: the bid is chased on the priority schedule. Not awarded
+// (the client didn't win the project): the bid goes to Lost (CNA). "Einbau not awarded" (the client won it and
+// went with someone else): Lost (ENA). Neither archives anything. Lost moves go through the normal stage move,
+// so they are written to Procore first and refused cleanly if Procore refuses.
+const AWARD_STATUSES = ["unknown", "no_decision", "awarded", "not_awarded"];
+const LOST_REASON_CNA = "CNA: the client did not win the project";
+const LOST_REASON_ENA = "ENA: the client awarded it, but not to Einbau";
+// (the lost reason for ENA is that text followed by the person's own reason)
+async function handleAwardStatus(bidId, request, sql, env, user) {
+  const body = await parseBody(request);
+  const [bid] = await sql`select * from bids where id = ${bidId}`;
+  if (!bid) return json({ error: "bid_not_found" }, 404);
+  const denied = await bidAccess(sql, user, bid);
+  if (denied) return denied;
+  const tooEarly = noFollowups(bid);
+  if (tooEarly) return tooEarly;
+  if (["complete", "lost", "no_bid"].includes(bid.stage)) return json({ error: "closed_bid", detail: "This bid is already closed." }, 422);
+
+  const note = (reason) => sql`insert into bid_followup_events (bid_id, kind, reason, by_username) values (${bidId}, 'priority', ${reason}, ${user.username})`;
+  const lostMove = async (reason, extra = {}) => {
+    if (!canMoveStages(user)) return forbidden("Only estimators and admins can close a bid out, because this moves it to Lost. Ask an estimator.");
+    const req = new Request("https://crm.invalid/stage", { method: "POST", body: JSON.stringify({ to_stage: "lost", lost_reason: reason, note: reason, ...extra }) });
+    return handleBidStageChange(bidId, req, sql, env, user);
+  };
+
+  if (body.action === "einbau_not_awarded") {
+    // Why Einbau didn't get it is required: it is the win/loss reason that reporting will rely on.
+    const why = String(body.reason || "").trim().slice(0, 500);
+    if (why.length < 3) return json({ error: "reason_required", detail: "Say why Einbau didn't get it, for example price, schedule or the client's choice of another contractor." }, 400);
+    const res = await lostMove(`${LOST_REASON_ENA} — ${why}`);
+    if (res.status >= 400) return res;
+    await sql`update bids set client_award_status = 'awarded', updated_at = now() where id = ${bidId}`;
+    await note(`Einbau not awarded: ${why}`);
+    return res;
+  }
+
+  const status = String(body.status || "");
+  if (!AWARD_STATUSES.includes(status)) return json({ error: "bad_status", detail: "Status must be one of: " + AWARD_STATUSES.join(", ") }, 400);
+  if (status === (bid.client_award_status || "unknown")) return json({ ok: true, client_award_status: status, unchanged: true });
+
+  if (status === "not_awarded") {
+    const res = await lostMove(LOST_REASON_CNA);
+    if (res.status >= 400) return res;
+    await sql`update bids set client_award_status = 'not_awarded', updated_at = now() where id = ${bidId}`;
+    await note("Client not awarded: moved to Lost (CNA)");
+    return res;
+  }
+
+  let next = bid.next_action_date ? dayOf(bid.next_action_date) : null;
+  if (status === "awarded") {
+    // Chased on the priority schedule from now: pull the next follow-up in if it is further away than that.
+    const settings = await getCrmSettings(sql);
+    const days = settings.priorityCadence[bid.stage];
+    if (days) {
+      const soonest = new Date(userToday(user) + "T00:00:00Z");
+      soonest.setUTCDate(soonest.getUTCDate() + days);
+      const soon = soonest.toISOString().slice(0, 10);
+      if (!next || next > soon) next = soon;
+    }
+  }
+  await sql`update bids set client_award_status = ${status}, next_action_date = ${next}, updated_at = now() where id = ${bidId}`;
+  const label = { unknown: "Unknown", no_decision: "No decision", awarded: "Awarded" }[status];
+  await note(status === "awarded" ? "Client award status: Awarded. This bid is now chased on the priority schedule." : `Client award status: ${label}`);
+  return json({ ok: true, client_award_status: status, next_action_date: next });
+}
+
 async function handleFollowupDateSet(bidId, request, sql, user) {
   const body = await parseBody(request);
   const [bid] = await sql`select id, owner_username, estimator_username, next_action_date, stage from bids where id = ${bidId}`;
@@ -3109,7 +3176,7 @@ async function handleFollowupsList(url, sql, user) {
   const rows = await sql`
     select b.*, c.name as company_name, c.hot_lead as company_hot_lead, ct.email as contact_email,
       ct.first_name as contact_first_name, ct.last_name as contact_last_name,
-      (b.priority_bid or b.scout_tier = 'A' or (coalesce(c.hot_lead, false) and not coalesce(c.blacklisted, false))) as priority,
+      (b.priority_bid or b.client_award_status = 'awarded' or b.scout_tier = 'A' or (coalesce(c.hot_lead, false) and not coalesce(c.blacklisted, false))) as priority,
       (b.stage = 'estimating') as estimating_hold
     from bids b left join companies c on c.id = b.company_id left join contacts ct on ct.id = b.contact_id
     where b.stage in ('estimating', 'bid_submitted', 'accepted', 'in_progress', 'delayed') and b.source_archived = false
@@ -3852,6 +3919,11 @@ SELF_MIGRATIONS.push({
     `alter table bid_emails add column if not exists deleted_at timestamptz`,
     `alter table bid_emails add column if not exists deleted_by text`,
   ],
+});
+SELF_MIGRATIONS.push({
+  // Whether the CLIENT has awarded the project (Ben, 2026-12-15): unknown, no_decision, awarded, not_awarded.
+  id: "033_bids_client_award_status",
+  statements: [`alter table bids add column if not exists client_award_status text not null default 'unknown' check (client_award_status in ('unknown', 'no_decision', 'awarded', 'not_awarded'))`],
 });
 SELF_MIGRATIONS.push({
   // Bids not yet quoted have no follow-up features (Ben, 2026-12-15): clear the dates they were given.
@@ -4639,6 +4711,7 @@ async function handleRequest(request, env) {
         if (isUuid(parts[1]) && parts[2] === "emails" && request.method === "GET") return withRefresh(await handleEmailsList(parts[1], sql, auth.user));
         if (isUuid(parts[1]) && parts[2] === "emails" && request.method === "POST") return withRefresh(await handleEmailCreate(parts[1], request, sql, auth.user));
         if (isUuid(parts[1]) && parts[2] === "emails" && isUuid(parts[3]) && request.method === "DELETE") return withRefresh(await handleEmailDelete(parts[1], parts[3], sql, auth.user));
+        if (isUuid(parts[1]) && parts[2] === "award-status" && request.method === "POST") return withRefresh(await handleAwardStatus(parts[1], request, sql, env, auth.user));
         if (isUuid(parts[1]) && parts[2] === "followup-date" && request.method === "POST") return withRefresh(await handleFollowupDateSet(parts[1], request, sql, auth.user));
         if (isUuid(parts[1]) && parts[2] === "refresh-contacts" && request.method === "POST") return withRefresh(await handleRefreshContacts(parts[1], request, env, sql, auth.user));
         if (isUuid(parts[1]) && parts[2] === "chase" && request.method === "POST") return withRefresh(await handleChase(parts[1], request, env, sql, auth.user));
