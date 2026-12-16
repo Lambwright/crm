@@ -46,7 +46,8 @@ export default function BidBoard({ user, access, assignableUsers = [], onNotific
     if (can?.move_stages) api.agingPreview().then(setAging).catch(() => {});
   }, [can?.move_stages]);
 
-  const columns = showClosed ? [...BOARD_STAGES, "complete", "lost", "no_bid"] : BOARD_STAGES;
+  // No Bid is never a pipeline column (Ben, 2026-12-16): we declined the chance to bid. Those are counted on the SCOUT page.
+  const columns = showClosed ? [...BOARD_STAGES, "complete", "lost"] : BOARD_STAGES;
 
   function handleChanged() {
     load();
@@ -117,7 +118,7 @@ export default function BidBoard({ user, access, assignableUsers = [], onNotific
           </label>
           <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--text-secondary)" }}>
             <input type="checkbox" checked={showClosed} onChange={(e) => setShowClosed(e.target.checked)} />
-            Show closed / no-bid columns
+            Show closed columns
           </label>
         </div>
         <button className="btn btn-ghost btn-sm" onClick={load} disabled={loading}>{loading ? "↻ …" : "↻ Refresh"}</button>

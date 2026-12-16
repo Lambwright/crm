@@ -90,6 +90,63 @@ function Tile({ label, tip, value, color }) {
   );
 }
 
+// Why we declined and whom (Ben, 2026-12-16). Follows the period picker.
+function DeclineNotes({ title, rows }) {
+  if (!rows.length) return null;
+  return (
+    <details style={{ marginBottom: 10 }}>
+      <summary style={{ cursor: "pointer", fontSize: 13, fontWeight: 600 }}>{title} ({rows.length})</summary>
+      <table className="data-table" style={{ marginTop: 6 }}>
+        <thead><tr><th>Bid</th><th>Tier</th><th>Note</th></tr></thead>
+        <tbody>
+          {rows.map((r, i) => (
+            <tr key={i}>
+              <td>{r.project}<div className="row-secondary">{r.client} · {new Date(r.at).toLocaleDateString()}</div></td>
+              <td>{r.tier}</td>
+              <td style={{ fontSize: 12 }}>{r.note || "—"}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </details>
+  );
+}
+function DeclineDetail({ detail, phrase }) {
+  const [all, setAll] = useState(false);
+  if (!detail) return null;
+  const clients = all ? detail.clients : detail.clients.slice(0, 10);
+  return (
+    <div style={{ marginBottom: 22 }}>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(340px, 1fr))", gap: 16, marginBottom: 10 }}>
+        <div>
+          <div className="card-title">Why we declined</div>
+          <table className="data-table">
+            <thead><tr><th>Reason</th><th className="num">Bids</th></tr></thead>
+            <tbody>
+              {detail.reasons.map((r) => <tr key={r.reason}><td>{r.reason}</td><td className="num">{r.count}</td></tr>)}
+              {!detail.reasons.length && <tr><td colSpan={2} className="empty-state">Nothing declined {phrase}.</td></tr>}
+            </tbody>
+          </table>
+          <div className="field-help" style={{ marginTop: 6 }}>A bid with more than one disqualifier counts under each. "Not sent to the Bid Board" isn't part of the Declined total above: some are work that needed no quote, such as time and material.</div>
+        </div>
+        <div>
+          <div className="card-title">Who we declined</div>
+          <table className="data-table">
+            <thead><tr><th>Client</th><th className="num">Declined</th><th className="num">Not sent</th><th>Most common reason</th></tr></thead>
+            <tbody>
+              {clients.map((c) => <tr key={c.client}><td>{c.client}</td><td className="num">{c.declined}</td><td className="num">{c.not_sent}</td><td style={{ fontSize: 12 }}>{c.top_reason}</td></tr>)}
+              {!clients.length && <tr><td colSpan={4} className="empty-state">No clients to show.</td></tr>}
+            </tbody>
+          </table>
+          {detail.clients.length > 10 && <button className="btn btn-ghost btn-sm" style={{ marginTop: 6 }} onClick={() => setAll((a) => !a)}>{all ? "Show top 10" : `Show all ${detail.clients.length}`}</button>}
+        </div>
+      </div>
+      <DeclineNotes title="Estimator's choice: notes" rows={detail.choices} />
+      <DeclineNotes title="Not sent to the Bid Board: notes" rows={detail.not_sent} />
+    </div>
+  );
+}
+
 export default function ScoutStats({ access }) {
   const [range, setRange] = useState("all");
   const [from, setFrom] = useState("2026-06-08");
@@ -219,6 +276,8 @@ export default function ScoutStats({ access }) {
         <Tile label="Became a project" value={num(o.became_project)} tip="Won bids that now have a Procore project (HANDOFF created the project)." />
         <Tile label="Value of won bids (estimate)" value={money(o.won_value)} tip={<>The confirmed final value where one is entered, otherwise the bid's estimate, summed over the won bids above. The real contract figures from LEDGER are in the tiles that follow.</>} />
       </div>
+
+      <DeclineDetail detail={data.decline_detail} phrase={info.phrase} />
 
       <div className="card-title" style={{ marginBottom: 6 }}>
         <Tip label="Won projects: money from LEDGER" className="card-title">

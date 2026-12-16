@@ -747,7 +747,11 @@ async function handleScoutIntake(request, sql) {
   // since 2026-11-18), where SCOUT's new bids belong (Ben, 2026-12-08). The
   // Procore sync corrects it if Procore says otherwise. Without an id it is
   // still `rfq` until SCOUT creates the bid itself and always sends the id.
-  const initialStage = qualification_result === "no_bid" ? "no_bid" : (procore_bid_board_id ? "to_do" : "rfq");
+  // "Push to bid board" unticked and no Procore bid: it is not going on the board (usually declined; sometimes work that
+  // needs no quote, such as time and material), so it never shows on the pipeline (Ben, 2026-12-16).
+  const notForBoard = !procore_bid_board_id && body.scout_record?.push_to_bid === false;
+  const initialStage = qualification_result === "no_bid" || notForBoard ? "no_bid" : (procore_bid_board_id ? "to_do" : "rfq");
+  const storedNoBidReason = no_bid_reason ?? (notForBoard ? `Not sent to the Bid Board in SCOUT${overrideReason ? `: ${overrideReason}` : ""}` : null);
 
   const existingBid = await sql`select * from bids where rfq_ref = ${rfq_ref} limit 1`;
   let bid;
@@ -778,7 +782,7 @@ async function handleScoutIntake(request, sql) {
         procore_bid_board_id, next_action_date, override_reason, override_approver, disqualifiers
       ) values (
         ${rfq_ref}, ${project_name}, ${company.id}, ${contactRow ? contactRow.id : null}, ${qualification_result || "pending_review"},
-        ${scout_score ?? null}, ${scout_tier ?? null}, ${Boolean(hot_lead_applied)}, ${no_bid_reason ?? null}, ${bid_due_date ?? null}, ${initialStage},
+        ${scout_score ?? null}, ${scout_tier ?? null}, ${Boolean(hot_lead_applied)}, ${storedNoBidReason}, ${bid_due_date ?? null}, ${initialStage},
         ${procore_bid_board_id ?? null}, ${autoFollowUpDate(cadenceFor(settings, scout_tier === "A" || Boolean(company.hot_lead && !company.blacklisted)), initialStage, null)},
         ${overrideReason}, ${overrideApprover}, coalesce(${disqualifiers}::jsonb, '[]'::jsonb)
       ) returning *`;
@@ -1602,9 +1606,9 @@ async function handleScoutStats(url, sql) {
   const bounds = rangeBounds(range, { from: url.searchParams.get("from"), to: url.searchParams.get("to") });
   const startMs = bounds.start.getTime(), endMs = bounds.end.getTime();
 
-  const runs = await sql`select id, company_id, bid_id, source, outcome, ((payload->>'priority_client') = 'true') as priority_client, submitted_at, received_at, client, project_name, tier, total_score, disqualifiers, override_reason, override_approver, push_to_bid
+  const runs = await sql`select id, company_id, bid_id, source, outcome, ((payload->>'priority_client') = 'true') as priority_client, submitted_at, received_at, client, project_name, tier, total_score, disqualifiers, override_reason, override_approver, push_to_bid, notes
     from scout_runs where not excluded`;
-  const bids = await sql`select id, project_name, stage, created_at, final_value, estimated_value, procore_project_id, source_archived, (decided_at is not null) as decision_recorded from bids`;
+  const bids = await sql`select id, project_name, stage, created_at, final_value, estimated_value, procore_project_id, source_archived, (decided_at is not null) as decision_recorded, procore_bid_board_id from bids`;
   const bidById = new Map(bids.map((b) => [b.id, b]));
   const bidsByProject = new Map();
   for (const b of bids.sort((x, y) => new Date(x.created_at) - new Date(y.created_at))) bidsByProject.set(nsNorm(b.project_name), b);
@@ -1679,6 +1683,43 @@ async function handleScoutStats(url, sql) {
     }
   }
 
+  // ---- Why and whom we declined (Ben, 2026-12-16) -----------------------------
+  // A decline has a reason from, in order: its disqualifiers (a bid with two counts under both), a score of No Bid, or
+  // the estimator's own choice. "Not sent to the Bid Board" (submitted with that box unticked and never on the board) is
+  // listed separately: usually a decline, sometimes work that needs no quote.
+  const why = new Map();
+  const who = new Map();
+  const choices = [];
+  const notSent = [];
+  const companyNames = new Map((await sql`select id, name from companies`).map((c) => [c.id, c.name]));
+  const clip = (v) => String(v || "").replace(/\s+/g, " ").trim().slice(0, 220);
+  for (const u of inPeriod) {
+    const outcome = String(u.outcome || "").toLowerCase();
+    const declined = outcome === "declined";
+    const skipped = !declined && outcome !== "unknown" && u.push_to_bid === false && !u.bid?.procore_bid_board_id;
+    if (!declined && !skipped) continue;
+    const tier = normTier(u.tier) || "untiered";
+    const disq = Array.isArray(u.disqualifiers) ? u.disqualifiers.map((d) => String(d).trim()).filter(Boolean) : [];
+    const reasons = skipped ? ["Not sent to the Bid Board"] : disq.length ? disq : [tier === "No bid" ? "Scored too low (No Bid)" : "Estimator's choice"];
+    const client = companyNames.get(u.company_id) || String(u.client || "").trim() || "(no client)";
+    for (const r of reasons) why.set(r, (why.get(r) || 0) + 1);
+    const w = who.get(client) || { client, declined: 0, not_sent: 0, reasons: new Map() };
+    if (skipped) w.not_sent++; else w.declined++;
+    for (const r of reasons) w.reasons.set(r, (w.reasons.get(r) || 0) + 1);
+    who.set(client, w);
+    const item = { project: u.project_name, client, tier, at: new Date(u.at).toISOString(), note: clip(u.override_reason || u.notes) };
+    if (skipped) notSent.push(item);
+    else if (reasons[0] === "Estimator's choice") choices.push(item);
+  }
+  const newest = (a, b) => b.at.localeCompare(a.at);
+  const declineDetail = {
+    reasons: [...why.entries()].map(([reason, count]) => ({ reason, count })).sort((a, b) => b.count - a.count),
+    clients: [...who.values()].map((w) => ({ client: w.client, declined: w.declined, not_sent: w.not_sent, top_reason: [...w.reasons.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || "" }))
+      .sort((a, b) => (b.declined + b.not_sent) - (a.declined + a.not_sent) || a.client.localeCompare(b.client)),
+    choices: choices.sort(newest).slice(0, 50),
+    not_sent: notSent.sort(newest).slice(0, 50),
+  };
+
   // ---- Section B: cohorts by when the bid arrived (not period-filtered) ---------
   const startCut = new Date(PREQUAL_START + "T00:00:00Z").getTime();
   const MIDLATE = SUBMITTED_STAGES;
@@ -1750,6 +1791,7 @@ async function handleScoutStats(url, sql) {
     overrides,
     priority_proceeds: priorityProceeds,
     declined: { total: declinedScore + declinedDisq + declinedPerson + declinedOther, by_score: declinedScore, by_disqualifier: declinedDisq, by_person: declinedPerson, other: declinedOther },
+    decline_detail: declineDetail,
     outcomes: { won, lost, open, no_record: noRecord, became_project: becameProject, won_value: wonValue, won_estimate: wonEstimate },
     by_tier: ["A", "B", "C", "No bid", "untiered"].map((t) => byTier[t]).filter(Boolean),
     weekly: [...weekly.values()].sort((a, b) => a.week.localeCompare(b.week)),
@@ -3559,6 +3601,7 @@ async function reconcileBoardRows(sql, rows, { dry = false, importNew = false } 
 
   let attached = 0, updated = 0;
   const companyPcIds = new Map();
+  const openPcIds = new Map(); // live bids only, for spotting a company whose Procore id no longer agrees
   const finish = () => { out.attached = attached; out.updated = updated; return out; };
   for (const row of rows) {
     const boardId = String(row.id);
@@ -3597,7 +3640,10 @@ async function reconcileBoardRows(sql, rows, { dry = false, importNew = false } 
     }
     // The Procore company number of this bid's customer, when HANDOFF sends it (row.customer_company_id):
     // the real identity of the CRM company, so it is copied onto the company if the company has none.
-    if (bid.company_id && /^\d{1,18}$/.test(String(row.customer_company_id ?? ""))) companyPcIds.set(bid.company_id, String(row.customer_company_id));
+    if (bid.company_id && /^\d{1,18}$/.test(String(row.customer_company_id ?? ""))) {
+      companyPcIds.set(bid.company_id, String(row.customer_company_id));
+      if (!row.archived) openPcIds.set(bid.company_id + "|" + row.customer_company_id, [bid.company_id, String(row.customer_company_id)]);
+    }
 
     const newStage = String(row.status || "").toLowerCase();
     const stageKnown = STAGES.includes(newStage);
@@ -3649,6 +3695,13 @@ async function reconcileBoardRows(sql, rows, { dry = false, importNew = false } 
     let i = 1;
     for (const [cid, pc] of companyPcIds) { vals.push("($" + (i++) + "::uuid, $" + (i++) + "::bigint)"); params.push(cid, pc); }
     await sql.query("update companies c set procore_vendor_id = v.pc, updated_at = now() from (values " + vals.join(", ") + ") as v(cid, pc) where c.id = v.cid and c.procore_vendor_id is null", params);
+  }
+  // CRM keeps the id it first saw. When a live bid on the board names a different company id (a merge, or a second
+  // Procore entry for the same client), a person decides: it goes on "Needs fixing" once.
+  if (openPcIds.size && !dry) {
+    const vals = []; const params = []; let i = 1;
+    for (const [cid, pc] of openPcIds.values()) { vals.push("($" + (i++) + "::uuid, $" + (i++) + "::bigint)"); params.push(cid, pc); }
+    await sql.query("insert into review_queue (kind, item_key, summary, details, actor) select 'data_fix', 'pcid:' || c.id || ':' || v.pc, 'CRM and Procore disagree on the company id for ' || c.name, jsonb_build_object('CRM has', c.procore_vendor_id::text, 'Procore Bid Board shows', v.pc::text), 'procore_sync' from (values " + vals.join(", ") + ") as v(cid, pc) join companies c on c.id = v.cid where c.procore_vendor_id is not null and c.procore_vendor_id <> v.pc on conflict do nothing", params);
   }
   // When each open bid entered its current bucket (Procore's last_status_change), in one bulk write.
   if (!dry) {
@@ -4295,6 +4348,12 @@ SELF_MIGRATIONS.push({
     `alter table review_queue add column if not exists details jsonb`,
     `create unique index if not exists review_queue_kind_key_idx on review_queue (kind, item_key) where item_key is not null`,
   ],
+});
+SELF_MIGRATIONS.push({
+  // BEZ Industries was merged with "Bez Architectural Woodwork" in NetSuite and Procore (Ben, 2026-12-16); CRM still held
+  // the retired Procore company id.
+  id: "041_bez_procore_vendor_id",
+  statements: [`update companies set procore_vendor_id = 562949967724784, updated_at = now() where netsuite_customer_id = '22114' and procore_vendor_id = 562949967724006`],
 });
 SELF_MIGRATIONS.push({
   // The Bid Board LIST never carries the primary contact (only a single-bid read does), so the first version of the
