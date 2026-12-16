@@ -119,7 +119,7 @@ export const api = {
 
   // Admin review queue (declined priority-client RFQs, overrides, blacklist, priority clients)
   getAdminReview: () => request(`/admin/review`),
-  resolveReviewItem: (id, note) => request(`/admin/review/resolve`, { method: "POST", body: { id, note } }),
+  resolveReviewItem: (id, note, decision) => request(`/admin/review/resolve`, { method: "POST", body: { id, note, decision } }),
 
   // Follow-up manager dashboard: progress, bulk assignment, auto-assignment rules
   getFollowupDashboard: () => request(`/followups/dashboard`),

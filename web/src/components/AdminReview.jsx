@@ -49,6 +49,43 @@ function DeclinedRow({ item, onDone }) {
   );
 }
 
+const FIX_KINDS = { procore_company_link: "Company picked by hand", data_fix: "Record to fix" };
+const DETAIL_LABELS = { ns_name: "NetSuite", ns_customer_id: "NetSuite id", procore_name: "Procore", procore_vendor_id: "Procore id" };
+
+function FixRow({ item, onDone }) {
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+  const open = item.status === "open";
+  const link = item.kind === "procore_company_link";
+  async function decide(decision) {
+    setBusy(true); setError(null);
+    try { await api.resolveReviewItem(item.id, note, decision); onDone(); } catch (e) { setError(e.data?.detail || e.message); setBusy(false); }
+  }
+  const details = Object.entries(item.details || {}).filter(([, v]) => v !== null && v !== "");
+  return (
+    <div className="card" style={{ marginBottom: 8, opacity: open ? 1 : 0.7 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+        <div style={{ maxWidth: 640 }}>
+          <div style={{ fontWeight: 600 }}>{item.summary}</div>
+          <div className="row-secondary">{FIX_KINDS[item.kind] || item.kind} · reported by {item.actor || "—"} on {fmtDate(item.created_at)}{item.rfq_ref ? ` · ${item.rfq_ref}` : ""}</div>
+          {details.length > 0 && <div style={{ marginTop: 6, fontSize: 13 }}>{details.map(([k, v]) => <div key={k}><span className="row-secondary">{DETAIL_LABELS[k] || k}:</span> {String(v)}</div>)}</div>}
+          {link && open && <div className="field-help" style={{ marginTop: 4 }}>Make the link in NetSuite first, then approve. Approving saves it in CRM only.</div>}
+          {!open && <div className="field-help" style={{ marginTop: 4 }}>{item.status === "dismissed" ? "Dismissed" : "Done"} by {item.resolved_by} on {fmtDate(item.resolved_at)}{item.resolution_note ? `: ${item.resolution_note}` : ""}</div>}
+        </div>
+        {open && (
+          <div style={{ display: "flex", gap: 8, alignItems: "flex-start", flexWrap: "wrap" }}>
+            <input placeholder="Note (optional)" value={note} onChange={(e) => setNote(e.target.value)} style={{ minWidth: 200 }} />
+            <button className="btn btn-accent btn-sm" disabled={busy} onClick={() => decide("approved")}>{link ? "Approve" : "Mark fixed"}</button>
+            <button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => decide("dismissed")}>Dismiss</button>
+          </div>
+        )}
+      </div>
+      {error && <div className="login-error" style={{ marginTop: 6 }}>{error}</div>}
+    </div>
+  );
+}
+
 export default function AdminReview() {
   const [data, setData] = useState(null);
   const [error, setError] = useState(null);
@@ -67,8 +104,23 @@ export default function AdminReview() {
     return left > 0 ? `expires in ${left} day${left === 1 ? "" : "s"}` : "expiring now";
   };
 
+  const fixes = data.fixes || [];
   return (
     <>
+      <Section
+        title="Needs fixing"
+        count={fixes.filter((f) => f.status === "open").length}
+        tip="Records a person has to look at. Nothing here changes on its own."
+        empty="Nothing to fix."
+      >
+        {fixes.filter((f) => f.status === "open").map((f) => <FixRow key={f.id} item={f} onDone={load} />)}
+      </Section>
+      {fixes.some((f) => f.status !== "open") && (
+        <details style={{ marginBottom: 24 }}>
+          <summary style={{ cursor: "pointer", fontSize: 13, fontWeight: 600 }}>Fixed or dismissed in the last 30 days ({fixes.filter((f) => f.status !== "open").length})</summary>
+          <div style={{ marginTop: 8 }}>{fixes.filter((f) => f.status !== "open").map((f) => <FixRow key={f.id} item={f} onDone={load} />)}</div>
+        </details>
+      )}
       <Section
         title="Declined priority-client RFQs: follow up"
         count={open.length}

@@ -1994,6 +1994,74 @@ async function handleFinancialsRefresh(request, env, sql, user) {
   return json({ ok: !data.refresh_error, refresh_error: data.refresh_error || null });
 }
 
+// POST /review-items: an app (SCOUT, or CRM's own cleanups) reports a record a person has to fix. Repeating the same
+// type + key returns the existing item and never reopens a decided one.
+const REVIEW_ITEM_TYPES = ["procore_company_link", "data_fix"];
+async function handleReviewItemCreate(request, sql, user) {
+  const body = await parseBody(request);
+  const type = String(body.type || ""), key = String(body.key || "").trim().slice(0, 200), summary = String(body.summary || "").trim().slice(0, 500);
+  if (!REVIEW_ITEM_TYPES.includes(type)) return json({ error: "bad_type", detail: "type must be one of: " + REVIEW_ITEM_TYPES.join(", ") }, 400);
+  if (!key || !summary) return json({ error: "key and summary are required" }, 400);
+  const details = body.details && typeof body.details === "object" ? JSON.stringify(body.details).slice(0, 4000) : null;
+  const [made] = await sql`
+    insert into review_queue (kind, item_key, summary, details, rfq_ref, project_name, actor)
+    values (${type}, ${key}, ${summary}, ${details}::jsonb, ${body.rfq_ref || null}, ${body.project_name || null}, ${user.username})
+    on conflict do nothing returning id, status`;
+  if (made) return json({ ok: true, id: made.id, status: made.status, created: true }, 201);
+  const [old] = await sql`select id, status from review_queue where kind = ${type} and (item_key = ${key} or rfq_ref = ${body.rfq_ref || null}) limit 1`;
+  return json({ ok: true, id: old?.id || null, status: old?.status || "open", created: false });
+}
+
+// Taking a card out of CRM without losing it: the whole card goes to merged_bids (so it can be put back) and SCOUT's
+// history for it moves to the card that stays, if there is one. A card with logged emails or help requests is left alone.
+// Its Procore bid id is remembered so the Bid Board sync doesn't import it again.
+async function setAsideCards(request, sql, user) {
+  const body = await parseBody(request);
+  const items = Array.isArray(body.items) ? body.items.slice(0, 50) : [];
+  const out = [];
+  for (const it of items) {
+    const [card] = await sql`select id, rfq_ref, project_name from bids where rfq_ref = ${String(it.ref || "")}`;
+    if (!card) { out.push({ ref: it.ref, result: "not_found" }); continue; }
+    const [keep] = it.keep_ref ? await sql`select id from bids where rfq_ref = ${String(it.keep_ref)}` : [];
+    if (it.keep_ref && !keep) { out.push({ ref: it.ref, result: "the card to keep was not found" }); continue; }
+    const [used] = await sql`select exists (select 1 from bid_emails where bid_id = ${card.id}) or exists (select 1 from bid_help_requests where bid_id = ${card.id}) as yes`;
+    if (used.yes) { out.push({ ref: it.ref, result: "has logged contact, left alone" }); continue; }
+    if (body.apply === true) {
+      await sql`insert into merged_bids (bid_id, merged_into, bid, stage_history, followup_events, merged_by)
+        select b.id, ${keep?.id || card.id}, to_jsonb(b),
+          coalesce((select jsonb_agg(to_jsonb(h)) from bid_stage_history h where h.bid_id = b.id), '[]'::jsonb),
+          coalesce((select jsonb_agg(to_jsonb(f)) from bid_followup_events f where f.bid_id = b.id), '[]'::jsonb), ${user.username}
+        from bids b where b.id = ${card.id} on conflict (bid_id) do nothing`;
+      if (keep) await sql`update scout_runs set bid_id = ${keep.id} where bid_id = ${card.id}`;
+      await sql`delete from bids where id = ${card.id} and exists (select 1 from merged_bids m where m.bid_id = ${card.id})`;
+    }
+    out.push({ ref: it.ref, project: card.project_name, result: body.apply === true ? "set aside" : "would set aside" });
+  }
+  return json({ items: out });
+}
+
+// Read-only: does the Bid Board itself hold two live bids with the same project name? One full read of the board.
+async function boardDuplicateReport(env, sql) {
+  const st = await bbState(sql);
+  if (st.backoff_until && new Date(st.backoff_until) > new Date()) return { ok: false, skipped: "backoff", backoff_until: st.backoff_until };
+  const read = await readBoardPages(env, { tailFrom: 1, maxCalls: 100 });
+  const hourKey = new Date().toISOString().slice(0, 13);
+  await kvSet(sql, BB_KEY, { ...st, hour: { key: hourKey, calls: (st.hour?.key === hourKey ? st.hour.calls : 0) + read.calls }, backoff_until: read.backoff_until || st.backoff_until || null });
+  if (read.stopped || !read.ended) return { ok: false, stopped: read.stopped || "incomplete", calls: read.calls };
+  const groups = new Map();
+  for (const recs of read.byPage.values()) for (const rec of recs) {
+    const r = toRow(rec);
+    if (r.archived) continue;
+    const k = nsNorm(r.name || "");
+    if (!k) continue;
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(r);
+  }
+  const dups = [...groups.values()].filter((g) => g.length > 1).map((g) => ({ name: g[0].name, copies: g.map((r) => ({ id: r.id, status: r.status, created: String(r.created_at || "").slice(0, 10), value: r.total })) }));
+  const open = (c) => !["COMPLETE", "LOST"].includes(c.status);
+  return { ok: true, calls: read.calls, live_bids: [...groups.values()].reduce((n, g) => n + g.length, 0), duplicate_names: dups.length, with_two_open: dups.filter((d) => d.copies.filter(open).length > 1).length, groups: dups };
+}
+
 // ---------------------------------------------------------------------------
 // Admin review: what the leadership should look at in one place (Ben, 2026-10-21):
 // declined priority-client RFQs (a queue to work through), SCOUT overrides, blacklisted
@@ -2005,10 +2073,20 @@ async function handleAdminReview(request, url, sql, user) {
     const body = await parseBody(request);
     if (!body.id) return json({ error: "id is required" }, 400);
     const [row] = await sql`
-      update review_queue set status = 'done', resolved_by = ${user.username}, resolved_at = now(), resolution_note = ${body.note || null}
-      where id = ${body.id} and status = 'open' returning id`;
+      update review_queue set status = ${["approved", "dismissed"].includes(body.decision) ? body.decision : "done"}, resolved_by = ${user.username}, resolved_at = now(), resolution_note = ${body.note || null}
+      where id = ${body.id} and status = 'open' returning id, kind, details`;
     if (!row) return json({ error: "not_found" }, 404);
-    return json({ ok: true });
+    // An approved company link is remembered on CRM's own record. Nothing is written to NetSuite from here.
+    let linked = false;
+    if (row.kind === "procore_company_link" && body.decision === "approved") {
+      const d = row.details || {};
+      if (d.ns_customer_id && /^\d{1,18}$/.test(String(d.procore_vendor_id || ""))) {
+        const done = await sql`update companies set procore_vendor_id = ${String(d.procore_vendor_id)}, updated_at = now()
+          where netsuite_customer_id = ${String(d.ns_customer_id)} and procore_vendor_id is null returning id`.catch(() => []);
+        linked = done.length > 0;
+      }
+    }
+    return json({ ok: true, linked });
   }
   if (url.pathname === "/admin/review" && request.method === "GET") {
     const declined = await sql`
@@ -2035,7 +2113,11 @@ async function handleAdminReview(request, url, sql, user) {
       select id, name, blacklist_reason, blacklisted_by, blacklisted_at from companies where blacklisted order by blacklisted_at desc nulls last, name`;
     const priority = await sql`
       select id, name, hot_lead_reason, hot_lead_set_by, hot_lead_set_at, priority_permanent from companies where hot_lead order by priority_permanent desc, hot_lead_set_at desc nulls last, name`;
-    return json({ declined, overrides, proceeds, blacklisted, priority });
+    const fixes = await sql`
+      select id, kind, summary, details, rfq_ref, project_name, actor, status, created_at, resolved_by, resolved_at, resolution_note
+      from review_queue where kind <> 'priority_declined' and (status = 'open' or resolved_at > now() - interval '30 days')
+      order by (status = 'open') desc, kind, created_at limit 300`;
+    return json({ declined, overrides, proceeds, blacklisted, priority, fixes });
   }
   return json({ error: "not_found" }, 404);
 }
@@ -3606,6 +3688,8 @@ async function importProcoreBid(sql, settings, row) {
     if (!dup[0].procore_bid_board_id) { await sql`update bids set procore_bid_board_id = ${boardId}, updated_at = now() where id = ${dup[0].id}`; return "already in CRM; linked to the board record"; }
     return "already in CRM";
   }
+  const [aside] = await sql`select 1 as x from merged_bids where bid->>'procore_bid_board_id' = ${boardId} limit 1`;
+  if (aside) return "set aside in CRM on purpose";
   let companyId = null;
   if (row.customer_name) {
     // Only ever LINKS to a company already in the directory; the estimator makes or links the real one.
@@ -4199,6 +4283,17 @@ SELF_MIGRATIONS.push({
        merged_at timestamptz not null default now(),
        merged_by text
      )`,
+  ],
+});
+SELF_MIGRATIONS.push({
+  // "Needs fixing": records a person has to look at, kept in the admin Review queue (Ben, 2026-12-16). item_key makes a
+  // repeat of the same problem one item; details holds what the reviewer needs to see.
+  id: "040_review_queue_fixes",
+  statements: [
+    `alter table review_queue add column if not exists item_key text`,
+    `alter table review_queue add column if not exists summary text`,
+    `alter table review_queue add column if not exists details jsonb`,
+    `create unique index if not exists review_queue_kind_key_idx on review_queue (kind, item_key) where item_key is not null`,
   ],
 });
 SELF_MIGRATIONS.push({
@@ -5173,6 +5268,15 @@ async function handleRequest(request, env) {
         if (!isCrmAdmin(auth.user)) return withRefresh(forbidden("Admin access required."));
         // Preview unless ?apply=1 is given.
         return withRefresh(json(await rfqCleanup(sql, { dry: url.searchParams.get("apply") !== "1", by: auth.user.username })));
+      }
+      if (url.pathname === "/review-items" && request.method === "POST") return withRefresh(await handleReviewItemCreate(request, sql, auth.user));
+      if (url.pathname === "/admin/set-aside" && request.method === "POST") {
+        if (!isCrmAdmin(auth.user)) return withRefresh(forbidden("Admin access required."));
+        return withRefresh(await setAsideCards(request, sql, auth.user));
+      }
+      if (url.pathname === "/admin/board-duplicates" && request.method === "GET") {
+        if (!isCrmAdmin(auth.user)) return withRefresh(forbidden("Admin access required."));
+        return withRefresh(json(await boardDuplicateReport(env, sql)));
       }
       if (url.pathname === "/admin/rfq-match" && request.method === "GET") {
         if (!isCrmAdmin(auth.user)) return withRefresh(forbidden("Admin access required."));
