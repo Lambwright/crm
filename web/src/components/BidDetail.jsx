@@ -39,6 +39,9 @@ export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, 
   const [dateOpen, setDateOpen] = useState(false);
   // "Einbau not awarded": the reason is required.
   const [enaOpen, setEnaOpen] = useState(false);
+  const [enaReasonId, setEnaReasonId] = useState("");
+  const [enaReasons, setEnaReasons] = useState([]);
+  const [newReason, setNewReason] = useState(null); // the "+ New reason" pop-out: { label, description, confirmed, error }
   const [enaReason, setEnaReason] = useState("");
   const [dateDraft, setDateDraft] = useState({ date: "", reason: "" });
   // Which wording the follow-up draft is on (the "Different wording" button cycles it).
@@ -266,13 +269,28 @@ export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, 
       setBusy(false);
     }
   }
+  function openEna() {
+    setEnaOpen(true);
+    api.lostReasons().then((r) => setEnaReasons((r.reasons || []).filter((x) => x.active))).catch(() => {});
+  }
+  async function addEnaReason() {
+    try {
+      const r = await api.addLostReason(newReason.label.trim(), newReason.description.trim());
+      setEnaReasons((list) => (list.some((x) => x.id === r.reason.id) ? list : [...list.filter((x) => x.label !== "Other"), r.reason, ...list.filter((x) => x.label === "Other")]));
+      setEnaReasonId(r.reason.id);
+      setNewReason(null);
+    } catch (e) {
+      setNewReason((n) => n && { ...n, error: e.data?.detail || e.message });
+    }
+  }
   async function handleEinbauNotAwarded() {
     setBusy(true);
     setStageError(null);
     try {
-      await api.einbauNotAwarded(id, enaReason);
+      await api.einbauNotAwarded(id, enaReasonId, enaReason);
       setEnaOpen(false);
       setEnaReason("");
+      setEnaReasonId("");
       load();
       onChanged?.();
     } catch (e) {
@@ -463,18 +481,50 @@ export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, 
         {!closed && (
           <div style={{ marginBottom: 10 }}>
             {!enaOpen ? (
-              <button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => setEnaOpen(true)} title="The client awarded the project, but not to Einbau. Moves the bid to Lost (ENA).">Einbau not awarded</button>
+              <button className="btn btn-ghost btn-sm" disabled={busy} onClick={openEna} title="The client awarded the project, but not to Einbau. Moves the bid to Lost (ENA).">Einbau not awarded</button>
             ) : (
               <div className="card" style={{ background: "var(--bg-page)" }}>
                 <div className="card-title">Einbau not awarded</div>
                 <div className="field-help" style={{ marginBottom: 8 }}>The client awarded the project, but not to Einbau. This moves the bid to Lost (ENA) in Procore and in CRM. It is not archived.</div>
                 <div className="field" style={{ marginBottom: 8 }}>
                   <label>Why didn't Einbau get it? (required)</label>
-                  <textarea rows={3} value={enaReason} onChange={(e) => setEnaReason(e.target.value)} placeholder="e.g. Our price was higher; the client went with their usual contractor" />
+                  <select value={enaReasonId} onChange={(e) => (e.target.value === "__new__" ? setNewReason({ label: "", description: "", confirmed: false, error: null }) : setEnaReasonId(e.target.value))}>
+                    <option value="">Pick a reason…</option>
+                    {enaReasons.map((r) => <option key={r.id} value={r.id}>{r.label}</option>)}
+                    <option value="__new__">+ New reason…</option>
+                  </select>
+                </div>
+                {newReason && (
+                  <div className="modal-backdrop" onClick={() => setNewReason(null)}>
+                    <div className="modal" style={{ maxWidth: 480 }} onClick={(e) => e.stopPropagation()}>
+                      <div className="card-title">New loss reason</div>
+                      <div className="field-help" style={{ marginBottom: 10 }}>Reasons are counted on the dashboard, so please use an existing one if it is close. Already on the list: {enaReasons.map((r) => r.label).join(" · ")}</div>
+                      <div className="field" style={{ marginBottom: 8 }}>
+                        <label>Short name (required)</label>
+                        <input value={newReason.label} maxLength={80} onChange={(e) => setNewReason((n) => ({ ...n, label: e.target.value }))} />
+                      </div>
+                      <div className="field" style={{ marginBottom: 8 }}>
+                        <label>When should it be used, and why doesn't an existing reason fit? (required)</label>
+                        <textarea rows={3} value={newReason.description} maxLength={300} onChange={(e) => setNewReason((n) => ({ ...n, description: e.target.value }))} />
+                      </div>
+                      <label style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 10 }}>
+                        <input type="checkbox" checked={newReason.confirmed} onChange={(e) => setNewReason((n) => ({ ...n, confirmed: e.target.checked }))} /> I checked the list and none of these fit
+                      </label>
+                      {newReason.error && <div style={{ color: "var(--red)", marginBottom: 8 }}>{newReason.error}</div>}
+                      <div className="modal-actions">
+                        <button className="btn btn-ghost" type="button" onClick={() => setNewReason(null)}>Cancel</button>
+                        <button className="btn btn-accent" type="button" disabled={!newReason.confirmed || newReason.label.trim().length < 3 || newReason.description.trim().length < 10} onClick={addEnaReason}>Add to list</button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+                <div className="field" style={{ marginBottom: 8 }}>
+                  <label>Anything to add? (optional)</label>
+                  <textarea rows={2} value={enaReason} onChange={(e) => setEnaReason(e.target.value)} placeholder="e.g. They went about 8% lower with their usual supplier" />
                 </div>
                 <div style={{ display: "flex", gap: 8 }}>
-                  <button className="btn btn-accent btn-sm" disabled={busy || enaReason.trim().length < 3} onClick={handleEinbauNotAwarded}>{busy ? "Moving in Procore…" : "Mark Einbau not awarded"}</button>
-                  <button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => { setEnaOpen(false); setEnaReason(""); }}>Cancel</button>
+                  <button className="btn btn-accent btn-sm" disabled={busy || !enaReasonId} onClick={handleEinbauNotAwarded}>{busy ? "Moving in Procore…" : "Mark Einbau not awarded"}</button>
+                  <button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => { setEnaOpen(false); setEnaReason(""); setEnaReasonId(""); }}>Cancel</button>
                 </div>
               </div>
             )}

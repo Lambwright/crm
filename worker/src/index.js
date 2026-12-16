@@ -698,7 +698,23 @@ async function handleMintRfqRef(sql, user) {
 
 async function handleScoutIntake(request, sql) {
   const body = await parseBody(request);
-  const { rfq_ref, project_name, company_name, procore_vendor_id, contact, qualification_result, scout_score, scout_tier, hot_lead_applied, no_bid_reason, bid_due_date, procore_bid_board_id } = body;
+  const { rfq_ref, project_name, company_name, procore_vendor_id, contact, qualification_result, scout_score, scout_tier, hot_lead_applied, no_bid_reason, bid_due_date } = body;
+  // SCOUT sends the Procore bid id as procore_bid_id (the Power Automate flow's answer); this route used to read only
+  // procore_bid_board_id, so the id was kept in the SCOUT log and never linked to the bid (found 2026-12-16). Take either,
+  // unless another CRM bid already holds that id (the sync may have imported it first).
+  let procore_bid_board_id = body.procore_bid_board_id ?? body.procore_bid_id ?? null;
+  let takeOver = null; // an imported copy that reached CRM first (the sync can run between the Procore create and this push)
+  if (procore_bid_board_id != null) {
+    procore_bid_board_id = String(procore_bid_board_id).trim() || null;
+    if (procore_bid_board_id) {
+      const [holder] = await sql`select rfq_ref from bids where procore_bid_board_id = ${procore_bid_board_id} limit 1`;
+      if (holder && holder.rfq_ref !== rfq_ref) {
+        const [copy] = await sql`select * from bids where procore_bid_board_id = ${procore_bid_board_id} limit 1`;
+        if (await untouchedImportedCopy(sql, copy)) takeOver = copy;
+        procore_bid_board_id = null;
+      }
+    }
+  }
   // Optional, sent by newer SCOUT builds: why/who for an override, and which
   // disqualifiers fired (a list of short strings). Absent = leave what's stored.
   const overrideReason = body.override_reason ?? null;
@@ -768,6 +784,11 @@ async function handleScoutIntake(request, sql) {
       ) returning *`;
     await sql`insert into bid_stage_history (bid_id, from_stage, to_stage, changed_by, note)
       values (${bid.id}, null, ${initialStage}, 'system', 'Created from SCOUT intake')`;
+  }
+
+  if (takeOver && !bid.procore_bid_board_id) {
+    await mergeImportedCopy(sql, bid, takeOver, "scout_intake");
+    [bid] = await sql`select * from bids where id = ${bid.id}`;
   }
 
   // A priority client's RFQ that an estimator declines is escalated: it lands in the admin
@@ -887,6 +908,38 @@ async function regionRejection(sql, next, current) {
 // selected client, and the customer import links every company to it), then the
 // exact name, then the same name ignoring case/punctuation/accents/spacing, then a
 // spelling that was merged away. `matched_by` says which one hit.
+// Past RFQs for one client, for SCOUT's PARSE step (Ben, 2026-12-16): project, tier, total score, outcome and submitted date,
+// newest first, from SCOUT's own run log (the pushed runs plus the imported Excel log). The client is named by CRM company
+// id, NetSuite id, Procore vendor id, or a name (same matching as /companies/lookup).
+async function handleCompanyRfqHistory(url, sql) {
+  const q = (k) => (url.searchParams.get(k) || "").trim();
+  const limit = Math.min(200, Math.max(1, Number(q("limit")) || 50));
+  let companyId = null, matchedBy = null;
+  if (isUuid(q("company_id"))) { companyId = q("company_id"); matchedBy = "company_id"; }
+  else if (q("procore_vendor_id")) {
+    const r = await sql`select id from companies where procore_vendor_id::text = ${q("procore_vendor_id")} limit 2`;
+    if (r.length === 1) { companyId = r[0].id; matchedBy = "procore_vendor_id"; }
+  } else if (q("ns_id") || q("name")) {
+    const found = await (await handleCompanyLookup(url, sql)).json();
+    if (found.found) { companyId = found.company.id; matchedBy = found.matched_by; }
+  } else return json({ error: "company_id, ns_id, procore_vendor_id or name is required" }, 400);
+  if (!companyId) return json({ found: false, rfqs: [] });
+  const [company] = await sql`select id, name from companies where id = ${companyId}`;
+  if (!company) return json({ found: false, rfqs: [] });
+  const rows = await sql`
+    select r.project_name, r.tier, r.total_score, r.outcome, r.submitted_at, b.stage as bid_stage
+    from scout_runs r left join bids b on b.id = r.bid_id
+    where r.company_id = ${companyId} and not r.excluded
+    order by r.submitted_at desc nulls last, r.received_at desc limit ${limit}`;
+  return json({
+    found: true, matched_by: matchedBy, company: { id: company.id, name: company.name },
+    rfqs: rows.map((r) => ({
+      project_name: r.project_name, tier: r.tier, total_score: r.total_score == null ? null : Number(r.total_score),
+      status: r.outcome, submitted_at: r.submitted_at, bid_stage: r.bid_stage || null,
+    })),
+  });
+}
+
 async function handleCompanyLookup(url, sql) {
   const name = (url.searchParams.get("name") || "").trim();
   const nsId = (url.searchParams.get("ns_id") || "").trim();
@@ -2588,8 +2641,10 @@ async function writeStageToProcore(env, sql, bid, toStage) {
   return { statusCode: toStage.toUpperCase() };
 }
 
-async function handleBidStageChange(id, request, sql, env, user) {
-  if (!canMoveStages(user)) return forbidden("Only estimators and admins can move bids between stages.");
+async function handleBidStageChange(id, request, sql, env, user, opts = {}) {
+  // opts.closeOut: the client-award buttons (Not awarded / Einbau not awarded) let anyone who can follow up a bid close it
+  // as Lost; every other stage move stays with estimators and admins.
+  if (!canMoveStages(user) && !opts.closeOut) return forbidden("Only estimators and admins can move bids between stages.");
   const body = await parseBody(request);
   const { to_stage } = body;
   if (!to_stage) return json({ error: "to_stage is required" }, 400);
@@ -3055,6 +3110,32 @@ const AWARD_STATUSES = ["unknown", "no_decision", "awarded", "not_awarded"];
 const LOST_REASON_CNA = "CNA: the client did not win the project";
 const LOST_REASON_ENA = "ENA: the client awarded it, but not to Einbau";
 // (the lost reason for ENA is that text followed by the person's own reason)
+async function handleLostReasonsList(sql) {
+  const reasons = await sql`select id, label, description, active from lost_reasons order by sort_order, label`;
+  return json({ reasons });
+}
+async function handleLostReasonAdd(request, sql, user) {
+  const body = await parseBody(request);
+  const label = String(body.label || "").trim().replace(/\s+/g, " ").slice(0, 80);
+  if (label.length < 3) return json({ error: "bad_label", detail: "Give the reason a short name (at least 3 letters)." }, 400);
+  const description = String(body.description || "").trim().slice(0, 300);
+  if (description.length < 10) return json({ error: "description_required", detail: "Say when this reason should be used and why none on the list fits." }, 400);
+  const [dup] = await sql`select id, label, active from lost_reasons where lower(label) = lower(${label})`;
+  if (dup) {
+    if (!dup.active) await sql`update lost_reasons set active = true where id = ${dup.id}`;
+    return json({ reason: { id: dup.id, label: dup.label, active: true }, existed: true });
+  }
+  const [row] = await sql`insert into lost_reasons (label, description, sort_order, created_by) values (${label}, ${description}, 80, ${user.username}) returning id, label, description, active`;
+  return json({ reason: row, existed: false }, 201);
+}
+async function handleLostReasonPatch(id, request, sql, user) {
+  if (!isCrmAdmin(user)) return forbidden("Only an admin can hide or restore a reason.");
+  const body = await parseBody(request);
+  if (typeof body.active !== "boolean") return json({ error: "active_required" }, 400);
+  const [row] = await sql`update lost_reasons set active = ${body.active} where id = ${id} returning id, label, active`;
+  return row ? json({ reason: row }) : json({ error: "not_found" }, 404);
+}
+
 async function handleAwardStatus(bidId, request, sql, env, user) {
   const body = await parseBody(request);
   const [bid] = await sql`select * from bids where id = ${bidId}`;
@@ -3067,18 +3148,21 @@ async function handleAwardStatus(bidId, request, sql, env, user) {
 
   const note = (reason) => sql`insert into bid_followup_events (bid_id, kind, reason, by_username) values (${bidId}, 'priority', ${reason}, ${user.username})`;
   const lostMove = async (reason, extra = {}) => {
-    if (!canMoveStages(user)) return forbidden("Only estimators and admins can close a bid out, because this moves it to Lost. Ask an estimator.");
+    // Anyone who can follow the bid up can close it as Lost (CNA / ENA). A bid still in Submitted (30 days) belongs to estimating.
+    if (!canMoveStages(user) && bid.stage === "estimating") return forbidden("This bid is still with the estimating team (Submitted, 30 days). Ask an estimator to close it out.");
     const req = new Request("https://crm.invalid/stage", { method: "POST", body: JSON.stringify({ to_stage: "lost", lost_reason: reason, note: reason, ...extra }) });
-    return handleBidStageChange(bidId, req, sql, env, user);
+    return handleBidStageChange(bidId, req, sql, env, user, { closeOut: true });
   };
 
   if (body.action === "einbau_not_awarded") {
-    // Why Einbau didn't get it is required: it is the win/loss reason that reporting will rely on.
-    const why = String(body.reason || "").trim().slice(0, 500);
-    if (why.length < 3) return json({ error: "reason_required", detail: "Say why Einbau didn't get it, for example price, schedule or the client's choice of another contractor." }, 400);
+    // The reason is picked from the managed list (required, it is what loss reporting counts); a note is optional.
+    const [reasonRow] = isUuid(body.reason_id) ? await sql`select id, label from lost_reasons where id = ${body.reason_id} and active` : [];
+    if (!reasonRow) return json({ error: "reason_required", detail: "Pick why Einbau didn't get it from the list." }, 400);
+    const extraNote = String(body.note || "").trim().slice(0, 500);
+    const why = extraNote ? `${reasonRow.label}: ${extraNote}` : reasonRow.label;
     const res = await lostMove(`${LOST_REASON_ENA} — ${why}`);
     if (res.status >= 400) return res;
-    await sql`update bids set client_award_status = 'awarded', updated_at = now() where id = ${bidId}`;
+    await sql`update bids set client_award_status = 'awarded', ena_reason_id = ${reasonRow.id}, updated_at = now() where id = ${bidId}`;
     await note(`Einbau not awarded: ${why}`);
     return res;
   }
@@ -4070,6 +4154,54 @@ SELF_MIGRATIONS.push({
   ],
 });
 SELF_MIGRATIONS.push({
+  // Why Einbau lost a bid the client awarded elsewhere (ENA), as a list people pick from, add to and report on
+  // (Ben, 2026-12-16). bids.ena_reason_id says which one a Lost (ENA) bid was closed with.
+  id: "037_lost_reasons",
+  statements: [
+    `create table if not exists lost_reasons (
+       id uuid primary key default gen_random_uuid(),
+       label text not null,
+       active boolean not null default true,
+       sort_order int not null default 100,
+       created_by text,
+       created_at timestamptz not null default now()
+     )`,
+    `create unique index if not exists lost_reasons_label_key on lost_reasons (lower(label))`,
+    `alter table bids add column if not exists ena_reason_id uuid references lost_reasons(id)`,
+    `insert into lost_reasons (label, sort_order, created_by) values
+       ('Price too high', 10, 'system'),
+       ('Lead time or schedule', 20, 'system'),
+       ('Client chose their existing or preferred supplier', 30, 'system'),
+       ('Scope or specification mismatch', 40, 'system'),
+       ('Quote was late or incomplete', 50, 'system'),
+       ('Concerns about capability or quality', 60, 'system'),
+       ('Client gave no reason', 90, 'system'),
+       ('Other', 99, 'system')
+     on conflict do nothing`,
+  ],
+});
+SELF_MIGRATIONS.push({
+  // What a loss reason added by a person is for (the "+ New reason" form asks for it).
+  id: "038_lost_reason_description",
+  statements: [`alter table lost_reasons add column if not exists description text`],
+});
+SELF_MIGRATIONS.push({
+  // A duplicate card the Bid Board import made is set aside here, whole (card, stage history, follow-up events), when
+  // the original SCOUT card takes over its Procore bid. Kept so it can be put back.
+  id: "039_merged_bids",
+  statements: [
+    `create table if not exists merged_bids (
+       bid_id uuid primary key,
+       merged_into uuid not null,
+       bid jsonb not null,
+       stage_history jsonb not null default '[]'::jsonb,
+       followup_events jsonb not null default '[]'::jsonb,
+       merged_at timestamptz not null default now(),
+       merged_by text
+     )`,
+  ],
+});
+SELF_MIGRATIONS.push({
   // The Bid Board LIST never carries the primary contact (only a single-bid read does), so the first version of the
   // contact check wrongly marked every bid "missing". Clear those; the contact fill below re-checks them properly.
   id: "036_reset_procore_contact_state",
@@ -4444,6 +4576,11 @@ async function handleDashboardSummary(sql, range, { includeArchived = INCLUDE_AR
     decided_win_rate_value: decidedWinRateValue,
     decided_win_rate_value_components: { complete: pcRow.complete_value, lost: pcRow.lost_value, total: decidedValueTotal },
     hot_leads: hotLeads[0]?.hot_lead_count || 0,
+    ena_reasons: await sql`
+      select r.label, count(*)::int as count, coalesce(sum(coalesce(b.submitted_value, b.estimated_value)), 0)::float as value
+      from bids b join lost_reasons r on r.id = b.ena_reason_id
+      where b.stage = 'lost' and b.decided_at >= ${cutoffIso} and b.decided_at < ${endIso}
+      group by r.label order by count(*) desc, r.label`,
     by_company: byCompany,
     by_region: byRegion,
     scout,
@@ -4561,6 +4698,94 @@ export async function runBidBoardSync(env, sql, { mode = "auto", dry = false } =
   return { ok: !read.stopped, ...last, backoff_until: read.backoff_until || null };
 }
 
+// ---------------------------------------------------------------------------
+// Stuck RFQ cleanup (Ben approved, 2026-12-16). A SCOUT card that never got its Procore id takes it from SCOUT's own log;
+// where the Bid Board import had already made a second card for that Procore bid, the imported copy is set aside in
+// merged_bids and the SCOUT card takes over. A copy anyone has worked on is left alone for a person to look at.
+// ---------------------------------------------------------------------------
+async function untouchedImportedCopy(sql, copy) {
+  if (!String(copy.rfq_ref || "").startsWith("PROCORE-")) return false;
+  if ((copy.client_award_status || "unknown") !== "unknown" || copy.priority_bid) return false;
+  const [r] = await sql`select
+      exists (select 1 from bid_stage_history h where h.bid_id = ${copy.id} and h.note = 'Imported from the Procore Bid Board (created there directly)') as imported,
+      exists (select 1 from bid_stage_history h where h.bid_id = ${copy.id} and h.changed_by not in ('procore_sync', 'system')) as moved,
+      exists (select 1 from bid_emails e where e.bid_id = ${copy.id}) as emails,
+      exists (select 1 from bid_help_requests q where q.bid_id = ${copy.id}) as help`;
+  return r.imported && !r.moved && !r.emails && !r.help;
+}
+async function mergeImportedCopy(sql, original, copy, by) {
+  await sql`insert into merged_bids (bid_id, merged_into, bid, stage_history, followup_events, merged_by)
+    select b.id, ${original.id}, to_jsonb(b),
+      coalesce((select jsonb_agg(to_jsonb(h)) from bid_stage_history h where h.bid_id = b.id), '[]'::jsonb),
+      coalesce((select jsonb_agg(to_jsonb(f)) from bid_followup_events f where f.bid_id = b.id), '[]'::jsonb), ${by}
+    from bids b where b.id = ${copy.id}
+    on conflict (bid_id) do nothing`;
+  await sql`delete from bids where id = ${copy.id} and exists (select 1 from merged_bids m where m.bid_id = ${copy.id})`;
+  await sql`update bids b set
+      procore_bid_board_id = c.bid->>'procore_bid_board_id',
+      stage = c.bid->>'stage',
+      source_status = c.bid->>'source_status',
+      source_archived = coalesce((c.bid->>'source_archived')::boolean, false),
+      procore_project_id = coalesce(b.procore_project_id, c.bid->>'procore_project_id'),
+      estimated_value = coalesce(b.estimated_value, (c.bid->>'estimated_value')::numeric),
+      company_id = coalesce(b.company_id, (c.bid->>'company_id')::uuid),
+      contact_id = coalesce(b.contact_id, (c.bid->>'contact_id')::uuid),
+      bid_due_date = coalesce(b.bid_due_date, (c.bid->>'bid_due_date')::date),
+      next_action_date = (c.bid->>'next_action_date')::date,
+      procore_customer_name = c.bid->>'procore_customer_name',
+      procore_status_changed_at = (c.bid->>'procore_status_changed_at')::timestamptz,
+      updated_at = now()
+    from merged_bids c where c.bid_id = ${copy.id} and b.id = ${original.id}`;
+  await sql`insert into bid_stage_history (bid_id, from_stage, to_stage, changed_by, note)
+    select b.id, ${original.stage}, b.stage, 'system', 'Linked to its Procore bid; the duplicate card made by the Bid Board import was set aside'
+    from bids b where b.id = ${original.id}`;
+}
+async function rfqCleanup(sql, { dry, by }) {
+  const rfq = await sql`
+    select b.*, (select r.procore_bid_id from scout_runs r where r.bid_id = b.id and r.procore_bid_id is not null order by r.received_at desc limit 1) as log_id
+    from bids b where b.stage = 'rfq' and b.procore_bid_board_id is null order by b.created_at`;
+  const all = await sql`select id, rfq_ref, project_name, stage, procore_bid_board_id, client_award_status, priority_bid from bids`;
+  const byBoard = new Map(all.filter((b) => b.procore_bid_board_id).map((b) => [String(b.procore_bid_board_id), b]));
+  const nameKey = (b) => nsNorm(b.project_name || "");
+  const out = { dry, attached: [], merged: [], review: [], not_on_board_by_choice: 0, unresolved: [] };
+  const push = await sql`select distinct on (bid_id) bid_id, push_to_bid from scout_runs where bid_id is not null order by bid_id, received_at desc`;
+  const pushOff = new Set(push.filter((p) => p.push_to_bid === false).map((p) => p.bid_id));
+  const taken = new Set();
+  for (const b of rfq) {
+    const card = { ref: b.rfq_ref, project: b.project_name };
+    const pid = b.log_id && /^\d{6,}$/.test(String(b.log_id).trim()) ? String(b.log_id).trim() : null;
+    if (pid) {
+      const holder = byBoard.get(pid);
+      if (!holder && !taken.has(pid)) {
+        taken.add(pid);
+        if (!dry) {
+          await sql`update bids set procore_bid_board_id = ${pid}, updated_at = now() where id = ${b.id} and procore_bid_board_id is null`;
+        }
+        out.attached.push(card);
+      } else if (holder && !taken.has(pid) && (await untouchedImportedCopy(sql, holder))) {
+        taken.add(pid);
+        if (!dry) await mergeImportedCopy(sql, b, holder, by);
+        out.merged.push(card);
+      } else {
+        out.review.push({ ...card, why: "Another card already holds its Procore bid", other: holder ? holder.rfq_ref : "a second card with the same Procore id", other_stage: holder?.stage || null });
+      }
+      continue;
+    }
+    const same = all.filter((o) => o.id !== b.id && nameKey(o) === nameKey(b));
+    const copies = [];
+    for (const o of same) if (o.procore_bid_board_id && !taken.has(String(o.procore_bid_board_id)) && (await untouchedImportedCopy(sql, o))) copies.push(o);
+    if (copies.length === 1 && same.filter((o) => o.stage === "rfq").length === 0) {
+      taken.add(String(copies[0].procore_bid_board_id));
+      if (!dry) await mergeImportedCopy(sql, b, copies[0], by);
+      out.merged.push(card);
+    } else if (same.length) {
+      out.review.push({ ...card, why: "Same project name as another card", other: same[0].rfq_ref, other_stage: same[0].stage });
+    } else if (pushOff.has(b.id)) out.not_on_board_by_choice++;
+    else out.unresolved.push(card);
+  }
+  return out;
+}
+
 // Read-only look at the RFQ bids that never got a Procore id (Ben, 2026-12-15): is each one on the Bid Board under
 // the same project name? One full read of the board (~53 calls), nothing written.
 async function rfqMatchReport(env, sql) {
@@ -4643,6 +4868,13 @@ async function handleRequest(request, env) {
           if (!auth.ok) return json({ error: "unauthorized", reason: auth.reason }, 401);
         }
         return await handleCompanyLookup(url, sql);
+      }
+      if (url.pathname === "/companies/rfq-history" && request.method === "GET") {
+        if (!isServiceCaller(request, env)) {
+          const auth = await requireLogin(request, env);
+          if (!auth.ok) return json({ error: "unauthorized", reason: auth.reason }, 401);
+        }
+        return await handleCompanyRfqHistory(url, sql);
       }
       if (url.pathname === "/procore-webhook" && request.method === "POST") {
         if (!isProcoreWebhookCaller(request, env)) return json({ error: "unauthorized" }, 401);
@@ -4894,6 +5126,11 @@ async function handleRequest(request, env) {
         return withRefresh(await handleContactPatch(parts[1], request, sql));
       }
 
+      if (parts[0] === "lost-reasons") {
+        if (parts.length === 1 && request.method === "GET") return withRefresh(await handleLostReasonsList(sql));
+        if (parts.length === 1 && request.method === "POST") return withRefresh(await handleLostReasonAdd(request, sql, auth.user));
+        if (isUuid(parts[1]) && request.method === "PATCH") return withRefresh(await handleLostReasonPatch(parts[1], request, sql, auth.user));
+      }
       if (parts[0] === "bids") {
         if (parts.length === 1 && request.method === "GET") return withRefresh(await handleBidsList(url, sql, auth.user));
         if (isUuid(parts[1]) && !parts[2] && request.method === "GET") return withRefresh(await handleBidDetail(parts[1], sql, auth.user));
@@ -4931,6 +5168,11 @@ async function handleRequest(request, env) {
         if (!isCrmAdmin(auth.user)) return withRefresh(forbidden("Admin access required."));
         const events = await sql`select id, received_at, resource_name, event_type, resource_id, payload from procore_webhook_events order by id desc limit 30`;
         return withRefresh(json({ hook: await procoreWebhookStatus(env), events }));
+      }
+      if (url.pathname === "/admin/rfq-cleanup" && request.method === "POST") {
+        if (!isCrmAdmin(auth.user)) return withRefresh(forbidden("Admin access required."));
+        // Preview unless ?apply=1 is given.
+        return withRefresh(json(await rfqCleanup(sql, { dry: url.searchParams.get("apply") !== "1", by: auth.user.username })));
       }
       if (url.pathname === "/admin/rfq-match" && request.method === "GET") {
         if (!isCrmAdmin(auth.user)) return withRefresh(forbidden("Admin access required."));

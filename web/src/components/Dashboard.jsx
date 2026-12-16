@@ -287,6 +287,28 @@ export default function Dashboard() {
         />
       </div>
 
+      <div style={{ marginBottom: 20 }}>
+        <div className="card-title">Why we lose when the client awards elsewhere (ENA)</div>
+        <table className="data-table">
+          <thead>
+            <tr><th>Reason</th><th className="num">Bids</th><th className="num">Quoted value</th></tr>
+          </thead>
+          <tbody>
+            {(summary.ena_reasons || []).map((r) => (
+              <tr key={r.label}>
+                <td>{r.label}</td>
+                <td className="num">{r.count}</td>
+                <td className="num">{fmtMoney(r.value)}</td>
+              </tr>
+            ))}
+            {(!summary.ena_reasons || summary.ena_reasons.length === 0) && (
+              <tr><td colSpan={3} className="empty-state">No Lost (ENA) bids with a reason in this period yet. The reason is picked when someone marks a bid "Einbau not awarded".</td></tr>
+            )}
+          </tbody>
+        </table>
+        <div className="field-help" style={{ marginTop: 6 }}>Counted by the date the bid was closed. Quoted value is the submitted value, or the estimate when none was entered.</div>
+      </div>
+
       <div>
         <div className="card-title">By region</div>
         <table className="data-table">
