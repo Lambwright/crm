@@ -127,22 +127,21 @@ function DeclineDetail({ detail, phrase }) {
               {!detail.reasons.length && <tr><td colSpan={2} className="empty-state">Nothing declined {phrase}.</td></tr>}
             </tbody>
           </table>
-          <div className="field-help" style={{ marginTop: 6 }}>A bid with more than one disqualifier counts under each. "Not sent to the Bid Board" isn't part of the Declined total above: some are work that needed no quote, such as time and material.</div>
+          <div className="field-help" style={{ marginTop: 6 }}>A bid with more than one disqualifier counts under each.</div>
         </div>
         <div>
           <div className="card-title">Who we declined</div>
           <table className="data-table">
-            <thead><tr><th>Client</th><th className="num">Declined</th><th className="num">Not sent</th><th>Most common reason</th></tr></thead>
+            <thead><tr><th>Client</th><th className="num">Declined</th><th>Most common reason</th></tr></thead>
             <tbody>
-              {clients.map((c) => <tr key={c.client}><td>{c.client}</td><td className="num">{c.declined}</td><td className="num">{c.not_sent}</td><td style={{ fontSize: 12 }}>{c.top_reason}</td></tr>)}
-              {!clients.length && <tr><td colSpan={4} className="empty-state">No clients to show.</td></tr>}
+              {clients.map((c) => <tr key={c.client}><td>{c.client}</td><td className="num">{c.declined}</td><td style={{ fontSize: 12 }}>{c.top_reason}</td></tr>)}
+              {!clients.length && <tr><td colSpan={3} className="empty-state">No clients to show.</td></tr>}
             </tbody>
           </table>
           {detail.clients.length > 10 && <button className="btn btn-ghost btn-sm" style={{ marginTop: 6 }} onClick={() => setAll((a) => !a)}>{all ? "Show top 10" : `Show all ${detail.clients.length}`}</button>}
         </div>
       </div>
       <DeclineNotes title="Estimator's choice: notes" rows={detail.choices} />
-      <DeclineNotes title="Not sent to the Bid Board: notes" rows={detail.not_sent} />
     </div>
   );
 }

@@ -1630,6 +1630,13 @@ async function handleScoutStats(url, sql) {
     if (b) scoutBidIds.add(b.id);
   }
 
+  // A decline is the Decline button, or an old submission with "Push to bid board" unticked that never reached the
+  // board. Ben, 2026-12-16: those are declines too, "no quote needed" included; SCOUT no longer allows the latter.
+  const isDecline = (u) => {
+    const outcome = String(u.outcome || "").toLowerCase();
+    return outcome === "declined" || (outcome !== "unknown" && u.push_to_bid === false && !u.bid?.procore_bid_board_id);
+  };
+
   // ---- Section A: activity in the period (by when SCOUT ran) -------------------
   const inPeriod = all.filter((u) => u.at >= startMs && u.at < endMs);
   const tiers = { A: 0, B: 0, C: 0, "No bid": 0, untiered: 0 };
@@ -1644,8 +1651,8 @@ async function handleScoutStats(url, sql) {
     const tier = normTier(u.tier) || "untiered";
     tiers[tier] = (tiers[tier] || 0) + 1;
     const disq = Array.isArray(u.disqualifiers) ? u.disqualifiers.length : 0;
-    const declined = String(u.outcome || "").toLowerCase() === "declined";
     const unknownOutcome = String(u.outcome || "").toLowerCase() === "unknown"; // scored on the sheet, no decision recorded
+    const declined = isDecline(u);
     const isPriorityProceed = !declined && !unknownOutcome && tier === "No bid" && u.priority_client === true;
     const isOverride = !declined && !unknownOutcome && tier === "No bid" && !isPriorityProceed;
     if (isPriorityProceed) priorityProceeds++;
@@ -1685,39 +1692,32 @@ async function handleScoutStats(url, sql) {
 
   // ---- Why and whom we declined (Ben, 2026-12-16) -----------------------------
   // A decline has a reason from, in order: its disqualifiers (a bid with two counts under both), a score of No Bid, or
-  // the estimator's own choice. "Not sent to the Bid Board" (submitted with that box unticked and never on the board) is
-  // listed separately: usually a decline, sometimes work that needs no quote.
+  // the estimator's own choice.
   const why = new Map();
   const who = new Map();
   const choices = [];
-  const notSent = [];
   const companyNames = new Map((await sql`select id, name from companies`).map((c) => [c.id, c.name]));
   const clip = (v) => String(v || "").replace(/\s+/g, " ").trim().slice(0, 220);
   for (const u of inPeriod) {
-    const outcome = String(u.outcome || "").toLowerCase();
-    const declined = outcome === "declined";
-    const skipped = !declined && outcome !== "unknown" && u.push_to_bid === false && !u.bid?.procore_bid_board_id;
-    if (!declined && !skipped) continue;
+    if (!isDecline(u)) continue;
     const tier = normTier(u.tier) || "untiered";
     const disq = Array.isArray(u.disqualifiers) ? u.disqualifiers.map((d) => String(d).trim()).filter(Boolean) : [];
-    const reasons = skipped ? ["Not sent to the Bid Board"] : disq.length ? disq : [tier === "No bid" ? "Scored too low (No Bid)" : "Estimator's choice"];
+    const reasons = disq.length ? disq : [tier === "No bid" ? "Scored too low (No Bid)" : "Estimator's choice"];
     const client = companyNames.get(u.company_id) || String(u.client || "").trim() || "(no client)";
     for (const r of reasons) why.set(r, (why.get(r) || 0) + 1);
-    const w = who.get(client) || { client, declined: 0, not_sent: 0, reasons: new Map() };
-    if (skipped) w.not_sent++; else w.declined++;
+    const w = who.get(client) || { client, declined: 0, reasons: new Map() };
+    w.declined++;
     for (const r of reasons) w.reasons.set(r, (w.reasons.get(r) || 0) + 1);
     who.set(client, w);
     const item = { project: u.project_name, client, tier, at: new Date(u.at).toISOString(), note: clip(u.override_reason || u.notes) };
-    if (skipped) notSent.push(item);
-    else if (reasons[0] === "Estimator's choice") choices.push(item);
+    if (reasons[0] === "Estimator's choice") choices.push(item);
   }
   const newest = (a, b) => b.at.localeCompare(a.at);
   const declineDetail = {
     reasons: [...why.entries()].map(([reason, count]) => ({ reason, count })).sort((a, b) => b.count - a.count),
-    clients: [...who.values()].map((w) => ({ client: w.client, declined: w.declined, not_sent: w.not_sent, top_reason: [...w.reasons.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || "" }))
-      .sort((a, b) => (b.declined + b.not_sent) - (a.declined + a.not_sent) || a.client.localeCompare(b.client)),
+    clients: [...who.values()].map((w) => ({ client: w.client, declined: w.declined, top_reason: [...w.reasons.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || "" }))
+      .sort((a, b) => b.declined - a.declined || a.client.localeCompare(b.client)),
     choices: choices.sort(newest).slice(0, 50),
-    not_sent: notSent.sort(newest).slice(0, 50),
   };
 
   // ---- Section B: cohorts by when the bid arrived (not period-filtered) ---------
