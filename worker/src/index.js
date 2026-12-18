@@ -105,6 +105,15 @@ function isServiceCaller(request, env) {
   return Boolean(key) && Boolean(env.CRM_SERVICE_KEY) && key === env.CRM_SERVICE_KEY;
 }
 
+// Counts each use of the shared SCOUT key per route per day, so a few clean days can be shown before the key is retired
+// (Ben, 2026-12-18). Never blocks the request.
+async function noteKeyUse(sql, route) {
+  try {
+    await sql`insert into service_key_use (route, day, hits, last_at) values (${route}, current_date, 1, now())
+      on conflict (route, day) do update set hits = service_key_use.hits + 1, last_at = now()`;
+  } catch (e) { console.log("noteKeyUse failed:", e.message); }
+}
+
 async function requireLogin(request, env) {
   const header = request.headers.get("Authorization") || "";
   const token = header.startsWith("Bearer ") ? header.slice(7) : null;
@@ -4350,6 +4359,11 @@ SELF_MIGRATIONS.push({
   ],
 });
 SELF_MIGRATIONS.push({
+  // How often the shared SCOUT key is still used, per route per day (see noteKeyUse).
+  id: "042_service_key_use",
+  statements: [`create table if not exists service_key_use (route text not null, day date not null, hits integer not null default 0, last_at timestamptz, primary key (route, day))`],
+});
+SELF_MIGRATIONS.push({
   // BEZ Industries was merged with "Bez Architectural Woodwork" in NetSuite and Procore (Ben, 2026-12-16); CRM still held
   // the retired Procore company id.
   id: "041_bez_procore_vendor_id",
@@ -5012,19 +5026,32 @@ async function handleRequest(request, env) {
     try {
       await ensureSchema(sql).catch((e) => console.error("ensureSchema failed", e));
       // Service-key-only routes (server-to-server, no Einbau ID session in the loop)
+      // SCOUT sends either the shared key (being retired, every use is counted) or the signed-in person's Einbau ID token.
+      // With a token, intake needs estimator level or above.
       if (url.pathname === "/intake/scout" && request.method === "POST") {
-        if (!isServiceCaller(request, env)) return json({ error: "unauthorized" }, 401);
-        return await handleScoutIntake(request, sql);
+        let refreshed = null;
+        if (isServiceCaller(request, env)) await noteKeyUse(sql, "/intake/scout");
+        else {
+          const auth = await requireLogin(request, env);
+          if (!auth.ok) return json({ error: "unauthorized", reason: auth.reason }, 401);
+          if (!isEstLevel(auth.user._crm.level)) return forbidden("Only estimators and admins can send an RFQ to CRM.");
+          refreshed = auth.refreshedToken;
+        }
+        const res = await handleScoutIntake(request, sql);
+        if (refreshed) res.headers.set("X-Refreshed-Token", refreshed);
+        return res;
       }
       if (url.pathname === "/companies/lookup" && request.method === "GET") {
-        if (!isServiceCaller(request, env)) {
+        if (isServiceCaller(request, env)) await noteKeyUse(sql, "/companies/lookup");
+        else {
           const auth = await requireLogin(request, env);
           if (!auth.ok) return json({ error: "unauthorized", reason: auth.reason }, 401);
         }
         return await handleCompanyLookup(url, sql);
       }
       if (url.pathname === "/companies/rfq-history" && request.method === "GET") {
-        if (!isServiceCaller(request, env)) {
+        if (isServiceCaller(request, env)) await noteKeyUse(sql, "/companies/rfq-history");
+        else {
           const auth = await requireLogin(request, env);
           if (!auth.ok) return json({ error: "unauthorized", reason: auth.reason }, 401);
         }
@@ -5332,6 +5359,11 @@ async function handleRequest(request, env) {
       if (url.pathname === "/admin/set-aside" && request.method === "POST") {
         if (!isCrmAdmin(auth.user)) return withRefresh(forbidden("Admin access required."));
         return withRefresh(await setAsideCards(request, sql, auth.user));
+      }
+      if (url.pathname === "/admin/service-key-use" && request.method === "GET") {
+        if (!isCrmAdmin(auth.user)) return withRefresh(forbidden("Admin access required."));
+        const rows = await sql`select route, to_char(day, 'YYYY-MM-DD') as day, hits, last_at from service_key_use where day > current_date - 30 order by day desc, route`;
+        return withRefresh(json({ rows }));
       }
       if (url.pathname === "/admin/board-duplicates" && request.method === "GET") {
         if (!isCrmAdmin(auth.user)) return withRefresh(forbidden("Admin access required."));
