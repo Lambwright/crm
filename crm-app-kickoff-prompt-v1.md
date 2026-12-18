@@ -34,8 +34,8 @@ Procore is the estimating/project system of record but is CRM-narrow — no
 company-level relationship tracking, no cross-bid history, no email archive.
 NetSuite is a fine ERP/accounting system but a genuinely painful CRM to
 configure: two planning documents already exist
-([`Einbau_Phase_1_Customer_Journey_Validation.docx`](Einbau_Phase_1_Customer_Journey_Validation.docx),
-[`Einbau_NetSuite_Technical_Implementation_Playbook.docx.pdf`](Einbau_NetSuite_Technical_Implementation_Playbook.docx.pdf))
+(`Einbau_Phase_1_Customer_Journey_Validation.docx` and
+`Einbau_NetSuite_Technical_Implementation_Playbook.docx.pdf`, kept off GitHub)
 scoping a multi-phase NetSuite configuration project (custom records, SuiteFlow
 workflows, saved searches, a pilot, governance) to get NetSuite to do this job.
 

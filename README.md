@@ -15,10 +15,9 @@ to "this app" — lives in
 extending this app; it explains *why* the shape below is what it is, not just
 what the shape is.
 
-The two original documents this was scoped from are kept alongside it for
-reference:
-- [`Einbau_Phase_1_Customer_Journey_Validation.docx`](Einbau_Phase_1_Customer_Journey_Validation.docx) — the approved business model (opportunity stages, account segments).
-- [`Einbau_NetSuite_Technical_Implementation_Playbook.docx.pdf`](Einbau_NetSuite_Technical_Implementation_Playbook.docx.pdf) — the technical spec this app implements against Postgres instead of NetSuite.
+The two original documents this was scoped from are kept off GitHub (documents don't live in this repo; Ben holds the copies):
+- `Einbau_Phase_1_Customer_Journey_Validation.docx` — the approved business model (opportunity stages, account segments).
+- `Einbau_NetSuite_Technical_Implementation_Playbook.docx.pdf` — the technical spec this app implements against Postgres instead of NetSuite.
 
 ## What it does
 
