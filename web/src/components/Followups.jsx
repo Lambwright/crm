@@ -7,6 +7,7 @@ import { saveBlob } from "../xlsx.js";
 import { buildFollowUpDraft } from "../followupTemplates.js";
 import BidDetail from "./BidDetail.jsx";
 import { BidNotes, FlagPicker } from "./BidFlagNotes.jsx";
+import { AWARD_LABELS, AwardSelect, EinbauNotAwarded } from "./BidOutcome.jsx";
 import { ExportMenu, Field, FilterToggle, MultiSelect } from "./Filters.jsx";
 import PrintFollowups from "./PrintFollowups.jsx";
 import Loading from "./Loading.jsx";
@@ -226,13 +227,14 @@ function Card({ bid, today, nameOf, open, onToggle, onChanged, onEmail, onCall, 
   const late = due ? daysBetween(due, today) : null;
   const owner = ownerOf(bid);
   return (
-    <div className={"fu-card" + (flag ? " flagged" : "")} style={flag ? { "--fl": flag.rgb } : undefined}>
+    <div className={"fu-card" + (flag ? " flagged" : "") + (flag?.important ? " important" : "")} style={flag ? { "--fl": flag.rgb } : undefined}>
       <button type="button" className="fu-row fu-grid" aria-expanded={open} onClick={onToggle}>
         <span className="fu-main" style={{ minWidth: 0 }}>
           <span className="fu-name">{bid.priority && flag?.key !== "hot" ? "🔥 " : ""}{bid.project_name}</span>
           <span className="row-secondary" style={{ display: "block" }}>
             {flag && !flag.plain && <><span className="fu-flag">{flagLabel(bid)}</span> · </>}
             {STAGE_LABELS[bid.stage]} · {bid.company_name || "no client"}
+            {(bid.client_award_status || "unknown") !== "unknown" && <> · <span className="fu-award">Client: {AWARD_LABELS[bid.client_award_status].toLowerCase()}</span></>}
           </span>
           {bid.latest_note && !open && <span className="row-secondary fu-note" style={{ display: "block" }}>“{bid.latest_note}”</span>}
         </span>
@@ -273,8 +275,11 @@ function CardBody({ bid, nameOf, onChanged, onEmail, onCall, onOpenBid }) {
   }
   return (
     <div className="fu-open">
+      <div className="controls fu-controls">
+        <div className="control"><span className="kv-label">Flag</span><FlagPicker bid={bid} onDone={() => { load(); return onChanged?.(); }} /></div>
+        <div className="control"><span className="kv-label">Client award status</span><AwardSelect bid={bid} onDone={() => { load(); return onChanged?.(); }} /></div>
+      </div>
       <div className="fu-actions">
-        <FlagPicker bid={bid} onDone={() => { load(); return onChanged?.(); }} />
         <button className="btn btn-accent btn-sm" onClick={onEmail}>✉ Follow up by email</button>
         <button className="btn btn-ghost btn-sm" onClick={onCall}>Log a call</button>
         <button className="btn btn-ghost btn-sm" onClick={onOpenBid}>Open bid</button>
@@ -283,6 +288,7 @@ function CardBody({ bid, nameOf, onChanged, onEmail, onCall, onOpenBid }) {
             href={`https://us02.procore.com/webclients/host/companies/562949953508586/tools/bid-board/project/${bid.procore_bid_board_id}/details`}>↗ Procore</a>
         )}
         {suggest && <button className="btn btn-ghost btn-sm" disabled={suggesting} onClick={flagQuiet}>{bid.unanswered} contacts unanswered. Flag as not hearing back?</button>}
+        <span className="fu-end"><EinbauNotAwarded bid={bid} onDone={onChanged} /></span>
       </div>
       {error && <div style={{ color: "var(--red)", gridColumn: "1 / -1" }}>{error}</div>}
       <div>{detail ? <BidNotes bid={bid} notes={detail.notes || []} onSaved={(notes) => { setDetail((d) => ({ ...d, notes })); onChanged?.(); }} /> : <span className="row-secondary">Loading notes…</span>}</div>

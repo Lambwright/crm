@@ -54,7 +54,7 @@ export default function PrintFollowups({ orientation, title, bids, applied, sort
               {rows.map((b) => {
                 const f = flagOf(b), v = valueOf(b), c = contactOf(b), owner = ownerOf(b);
                 return (
-                  <tr key={b.id} style={{ height: ROW_H, ...(f ? { "--fl": f.rgb } : {}) }} className={f ? "flagged" : ""}>
+                  <tr key={b.id} style={{ height: ROW_H, ...(f ? { "--fl": f.rgb } : {}) }} className={f ? "flagged" + (f.important ? " important" : "") : ""}>
                     <td><div className="sheet-line"><b>{b.project_name}</b></div><div className="sheet-line sheet-sub">{f && !f.plain && <b className="fu-flag">{flagLabel(b)} · </b>}{STAGE_LABELS[b.stage]} · {b.company_name || "no client"}</div></td>
                     <td className="num" style={v >= BIG_VALUE ? { color: "#8FD67A", fontWeight: 700 } : undefined}>{v === null ? "—" : money(v)}</td>
                     <td>{localDay(b.last_email_at) || "—"}</td>

@@ -4,11 +4,11 @@ import Loading from "./Loading.jsx";
 import ProcoreContacts from "./ProcoreContacts.jsx";
 import ScoutRecord from "./ScoutRecord.jsx";
 import { BidNotes, FlagPicker } from "./BidFlagNotes.jsx";
+import { AWARD_LABELS, AwardSelect, EinbauNotAwarded } from "./BidOutcome.jsx";
 import { buildFollowUpDraft, variantCount } from "../followupTemplates.js";
 import { HANDOFF_STATUS_LABELS, NOT_PROCORE_BUCKETS, STAGE_LABELS, STAGE_MOVES_ENABLED, STAGE_ORDER, STAGE_REQUIREMENTS } from "../stages.js";
 
 const CONTACT_LABEL = { call: "Phone call", meeting: "In person", text: "Text / chat", other: "Other contact" };
-const AWARD_LABELS = { unknown: "Unknown", no_decision: "No decision", awarded: "Awarded", not_awarded: "Not awarded" };
 const CONTACT_ICON = { call: "📞", meeting: "🤝", text: "💬", other: "•" };
 
 export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, assignableUsers = [], initialToStage, initialTab, autoHandoffOnComplete, can }) {
@@ -38,12 +38,6 @@ export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, 
   const [chaseHelp, setChaseHelp] = useState({ to: "", note: "" });
   // Moving the follow-up date because the client asked.
   const [dateOpen, setDateOpen] = useState(false);
-  // "Einbau not awarded": the reason is required.
-  const [enaOpen, setEnaOpen] = useState(false);
-  const [enaReasonId, setEnaReasonId] = useState("");
-  const [enaReasons, setEnaReasons] = useState([]);
-  const [newReason, setNewReason] = useState(null); // the "+ New reason" pop-out: { label, description, confirmed, error }
-  const [enaReason, setEnaReason] = useState("");
   const [dateDraft, setDateDraft] = useState({ date: "", reason: "" });
   // Which wording the follow-up draft is on (the "Different wording" button cycles it).
   const [variant, setVariant] = useState(() => Math.floor(Math.random() * 1000));
@@ -153,7 +147,7 @@ export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, 
       ? pool
       : [{ username: currentValue, displayName: assignableUsers.find((u) => u.username === currentValue)?.displayName || currentValue }, ...pool];
     return (
-      <select value={currentValue || ""} onChange={(e) => assignField(field, e.target.value)} style={{ fontSize: 12, padding: "2px 4px" }}>
+      <select value={currentValue || ""} onChange={(e) => assignField(field, e.target.value)}>
         <option value="">— unassigned —</option>
         {options.map((u) => (
           <option key={u.username} value={u.username}>{u.displayName || u.username}</option>
@@ -250,52 +244,6 @@ export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, 
       onChanged?.();
     } catch (e) {
       setStageError(e.data?.detail || e.data?.error || e.message);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  // Client award status (Ben, 2026-12-15). "Not awarded" and "Einbau not awarded" move the bid to Lost in Procore and CRM.
-  async function handleAward(next) {
-    if (next === "not_awarded" && !window.confirm("Mark this bid Client not awarded?\n\nIt moves to Lost (CNA) in Procore and in CRM. It is not archived.")) return;
-    setBusy(true);
-    setStageError(null);
-    try {
-      await api.setAwardStatus(id, next);
-      load();
-      onChanged?.();
-    } catch (e) {
-      setStageError(e.data?.detail || e.message);
-    } finally {
-      setBusy(false);
-    }
-  }
-  function openEna() {
-    setEnaOpen(true);
-    api.lostReasons().then((r) => setEnaReasons((r.reasons || []).filter((x) => x.active))).catch(() => {});
-  }
-  async function addEnaReason() {
-    try {
-      const r = await api.addLostReason(newReason.label.trim(), newReason.description.trim());
-      setEnaReasons((list) => (list.some((x) => x.id === r.reason.id) ? list : [...list.filter((x) => x.label !== "Other"), r.reason, ...list.filter((x) => x.label === "Other")]));
-      setEnaReasonId(r.reason.id);
-      setNewReason(null);
-    } catch (e) {
-      setNewReason((n) => n && { ...n, error: e.data?.detail || e.message });
-    }
-  }
-  async function handleEinbauNotAwarded() {
-    setBusy(true);
-    setStageError(null);
-    try {
-      await api.einbauNotAwarded(id, enaReasonId, enaReason);
-      setEnaOpen(false);
-      setEnaReason("");
-      setEnaReasonId("");
-      load();
-      onChanged?.();
-    } catch (e) {
-      setStageError(e.data?.detail || e.message);
     } finally {
       setBusy(false);
     }
@@ -454,88 +402,29 @@ export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, 
           </div>
         )}
         <div className="card" style={{ marginBottom: 14 }}>
-          <div className="kv-grid">
-            <div className="kv"><span className="kv-label">Owner</span><span className="kv-value">{assignSelect("owner_username", bid.owner_username)}</span></div>
-            <div className="kv">
+          <div className="controls">
+            <div className="control"><span className="kv-label">Owner</span>{assignSelect("owner_username", bid.owner_username)}</div>
+            <div className="control">
               <span className="kv-label">Follow-up date</span>
-              <span className="kv-value">
+              <span className="control-date">
                 {bid.next_action_date ? String(bid.next_action_date).slice(0, 10) : "not set"}
-                {!closed && (
-                  <button className="btn btn-ghost btn-sm" style={{ marginLeft: 8 }} onClick={() => setDateOpen((o) => !o)}>{dateOpen ? "Cancel" : "Change"}</button>
-                )}
+                {!closed && <button type="button" className="link-btn" onClick={() => setDateOpen((o) => !o)}>{dateOpen ? "Cancel" : "Change"}</button>}
               </span>
             </div>
-            <div className="kv">
+            <div className="control">
               <span className="kv-label">Client award status</span>
-              <span className="kv-value">
-                {closed ? AWARD_LABELS[bid.client_award_status || "unknown"] : (
-                  <select value={bid.client_award_status || "unknown"} disabled={busy} onChange={(e) => handleAward(e.target.value)} style={{ fontSize: 12, padding: "2px 4px" }}>
-                    {Object.entries(AWARD_LABELS).map(([k, label]) => <option key={k} value={k}>{label}</option>)}
-                  </select>
-                )}
-              </span>
+              {closed ? <span className="control-date">{AWARD_LABELS[bid.client_award_status || "unknown"]}</span> : <AwardSelect bid={bid} onDone={() => { load(); onChanged?.(); }} />}
             </div>
-            {!closed && (
-              <div className="kv"><span className="kv-label">Flag</span><span className="kv-value"><FlagPicker bid={bid} onDone={() => { load(); onChanged?.(); }} /></span></div>
-            )}
-            {!closed && (
-              <div className="kv"><span className="kv-label">Priority bid</span><span className="kv-value"><label style={{ display: "flex", gap: 6, alignItems: "center" }}><input type="checkbox" checked={Boolean(bid.priority_bid)} disabled={busy} onChange={togglePriority} /> flag by hand</label></span></div>
-            )}
+            {!closed && <div className="control"><span className="kv-label">Flag</span><FlagPicker bid={bid} onDone={() => { load(); onChanged?.(); }} /></div>}
           </div>
-        {!closed && (
-          <div style={{ marginBottom: 10 }}>
-            {!enaOpen ? (
-              <button className="btn btn-ghost btn-sm" disabled={busy} onClick={openEna} title="The client awarded the project, but not to Einbau. Moves the bid to Lost (ENA).">Einbau not awarded</button>
-            ) : (
-              <div className="card" style={{ background: "var(--bg-page)" }}>
-                <div className="card-title">Einbau not awarded</div>
-                <div className="field-help" style={{ marginBottom: 8 }}>The client awarded the project, but not to Einbau. This moves the bid to Lost (ENA) in Procore and in CRM. It is not archived.</div>
-                <div className="field" style={{ marginBottom: 8 }}>
-                  <label>Why didn't Einbau get it? (required)</label>
-                  <select value={enaReasonId} onChange={(e) => (e.target.value === "__new__" ? setNewReason({ label: "", description: "", confirmed: false, error: null }) : setEnaReasonId(e.target.value))}>
-                    <option value="">Pick a reason…</option>
-                    {enaReasons.map((r) => <option key={r.id} value={r.id}>{r.label}</option>)}
-                    <option value="__new__">+ New reason…</option>
-                  </select>
-                </div>
-                {newReason && (
-                  <div className="modal-backdrop" onClick={() => setNewReason(null)}>
-                    <div className="modal" style={{ maxWidth: 480 }} onClick={(e) => e.stopPropagation()}>
-                      <div className="card-title">New loss reason</div>
-                      <div className="field-help" style={{ marginBottom: 10 }}>Reasons are counted on the dashboard, so please use an existing one if it is close. Already on the list: {enaReasons.map((r) => r.label).join(" · ")}</div>
-                      <div className="field" style={{ marginBottom: 8 }}>
-                        <label>Short name (required)</label>
-                        <input value={newReason.label} maxLength={80} onChange={(e) => setNewReason((n) => ({ ...n, label: e.target.value }))} />
-                      </div>
-                      <div className="field" style={{ marginBottom: 8 }}>
-                        <label>When should it be used, and why doesn't an existing reason fit? (required)</label>
-                        <textarea rows={3} value={newReason.description} maxLength={300} onChange={(e) => setNewReason((n) => ({ ...n, description: e.target.value }))} />
-                      </div>
-                      <label style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 10 }}>
-                        <input type="checkbox" checked={newReason.confirmed} onChange={(e) => setNewReason((n) => ({ ...n, confirmed: e.target.checked }))} /> I checked the list and none of these fit
-                      </label>
-                      {newReason.error && <div style={{ color: "var(--red)", marginBottom: 8 }}>{newReason.error}</div>}
-                      <div className="modal-actions">
-                        <button className="btn btn-ghost" type="button" onClick={() => setNewReason(null)}>Cancel</button>
-                        <button className="btn btn-accent" type="button" disabled={!newReason.confirmed || newReason.label.trim().length < 3 || newReason.description.trim().length < 10} onClick={addEnaReason}>Add to list</button>
-                      </div>
-                    </div>
-                  </div>
-                )}
-                <div className="field" style={{ marginBottom: 8 }}>
-                  <label>Anything to add? (optional)</label>
-                  <textarea rows={2} value={enaReason} onChange={(e) => setEnaReason(e.target.value)} placeholder="e.g. They went about 8% lower with their usual supplier" />
-                </div>
-                <div style={{ display: "flex", gap: 8 }}>
-                  <button className="btn btn-accent btn-sm" disabled={busy || !enaReasonId} onClick={handleEinbauNotAwarded}>{busy ? "Moving in Procore…" : "Mark Einbau not awarded"}</button>
-                  <button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => { setEnaOpen(false); setEnaReason(""); setEnaReasonId(""); }}>Cancel</button>
-                </div>
-              </div>
-            )}
-          </div>
-        )}
+          {!closed && (
+            <div className="controls-foot">
+              <label><input type="checkbox" checked={Boolean(bid.priority_bid)} disabled={busy} onChange={togglePriority} /> Priority bid, flagged by hand</label>
+              <EinbauNotAwarded bid={bid} onDone={() => { load(); onChanged?.(); }} />
+            </div>
+          )}
         {dateOpen && (
-          <div className="card" style={{ marginBottom: 12 }}>
+          <div className="card" style={{ margin: "14px 0 12px" }}>
             <div className="card-title">Move the follow-up date</div>
             <div className="field-row" style={{ flexWrap: "wrap", gap: 10 }}>
               <div className="field"><label>New date</label><input type="date" value={dateDraft.date} min={new Date().toISOString().slice(0, 10)} onChange={(e) => setDateDraft((d) => ({ ...d, date: e.target.value }))} /></div>

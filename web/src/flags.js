@@ -1,8 +1,9 @@
 // Follow-up flags: the keys match worker/src/flags.js. `rgb` colours the card, `xl` is the row colour in the Excel export.
+// `important` ones get a stronger colour than the rest (Ben, 2026-12-22).
 // `plain` ones are only a colour: the card shows no wording for them.
 // "hot" isn't picked by hand: it shows by itself when the client is marked hot and the bid has no flag of its own.
 export const FLAGS = [
-  { key: "awaiting_po", label: "Awarded, waiting for PO", rgb: "111,179,92", xl: "D5EBCB" },
+  { key: "awaiting_po", label: "Awarded, waiting for PO", important: true, rgb: "111,179,92", xl: "D5EBCB" },
   { key: "client_date", label: "Client will know by a date", rgb: "74,144,226", xl: "D3E4F8" },
   { key: "still_waiting", label: "Still waiting", rgb: "222,186,60", xl: "FBF0C4" },
   { key: "not_hearing_back", label: "Not hearing back", rgb: "150,105,225", xl: "E4D9F7" },
