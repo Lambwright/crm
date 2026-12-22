@@ -171,7 +171,7 @@ function CadenceEditor({ cadence, priorityCadence, holdDays, canEditDirectly, ma
         <thead><tr><th />{CADENCE_STAGES.map((k) => <th key={k} className="num">{STAGE_LABELS[k] || k}</th>)}</tr></thead>
         <tbody>
           <tr><td>Normal</td>{CADENCE_STAGES.map((k) => <td key={k} className="num">{cell(draft, setDraft, cadence, k)}</td>)}</tr>
-          <tr><td>🔥 Priority</td>{CADENCE_STAGES.map((k) => <td key={k} className="num">{cell(draftPriority, setDraftPriority, priorityCadence, k)}</td>)}</tr>
+          <tr><td>Priority</td>{CADENCE_STAGES.map((k) => <td key={k} className="num">{cell(draftPriority, setDraftPriority, priorityCadence, k)}</td>)}</tr>
         </tbody>
       </table>
       <p className="field-help" style={{ marginTop: 8 }}>
@@ -276,7 +276,7 @@ export default function FollowupManager() {
             {work.map((w) => (
               <tr key={w.id}>
                 <td><input type="checkbox" checked={picked.has(w.id)} onChange={() => toggle(w.id)} /></td>
-                <td>{w.priority ? "🔥 " : ""}{w.project_name}{w.slowed ? <span className="row-secondary"> · slowed</span> : null}</td><td>{w.company_name || "—"}</td><td>{STAGE_LABELS[w.stage] || w.stage}</td>
+                <td>{w.stage === "delayed" ? "🔥 " : ""}{w.project_name}{w.slowed ? <span className="row-secondary"> · slowed</span> : null}</td><td>{w.company_name || "—"}</td><td>{STAGE_LABELS[w.stage] || w.stage}</td>
                 <td style={{ color: w.days_overdue != null && w.days_overdue > 0 ? "var(--red)" : undefined }}>
                   {w.days_overdue == null ? "no date" : w.days_overdue > 0 ? `${w.days_overdue} day${w.days_overdue === 1 ? "" : "s"} overdue` : w.days_overdue === 0 ? "due today" : `due in ${-w.days_overdue} days`}
                 </td>

@@ -182,11 +182,11 @@ export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, 
     }
   }
 
-  async function togglePriority() {
+  async function setClientPriority(choice) {
     setBusy(true);
     setStageError(null);
     try {
-      await api.setBidPriority(id, !bid.priority_bid);
+      await api.setClientPriority(id, choice);
       load();
       onChanged?.();
     } catch (e) {
@@ -419,7 +419,15 @@ export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, 
           </div>
           {!closed && (
             <div className="controls-foot">
-              <label><input type="checkbox" checked={Boolean(bid.priority_bid)} disabled={busy} onChange={togglePriority} /> Priority bid, flagged by hand</label>
+              {bid.company_hot_lead && !bid.company_blacklisted ? (
+                <label>Priority client: treat this bid as{" "}
+                  <select aria-label="Priority or not" value={bid.client_priority == null ? "" : bid.client_priority ? "priority" : "not_priority"} disabled={busy} onChange={(e) => setClientPriority(e.target.value)}>
+                    {bid.client_priority == null && <option value="" disabled>Not chosen yet</option>}
+                    <option value="priority">Priority: followed up more often, goes to Watch List</option>
+                    <option value="not_priority">Not Priority: a normal bid</option>
+                  </select>
+                </label>
+              ) : <span />}
               <EinbauNotAwarded bid={bid} onDone={() => { load(); onChanged?.(); }} />
             </div>
           )}
@@ -433,9 +441,9 @@ export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, 
             </div>
           </div>
         )}
-        {(bid.priority_reasons || []).length > 0 || bid.priority_bid ? (
+        {(bid.priority_reasons || []).length > 0 ? (
           <div className="field-help" style={{ marginBottom: 6 }}>
-            🔥 Priority bid: {(bid.priority_reasons || []).join(", ")}. It is chased on the shorter priority schedule.
+            Priority bid: {(bid.priority_reasons || []).join(", ")}. It is chased on the shorter priority schedule.
           </div>
         ) : null}
         {bid.chase_slowed && (

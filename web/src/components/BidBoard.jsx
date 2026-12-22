@@ -136,7 +136,7 @@ export default function BidBoard({ user, access, assignableUsers = [], onNotific
         <div className="card" style={{ marginBottom: 12 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
             <div>
-              <strong>{aging.items.length}</strong> bid{aging.items.length === 1 ? " is" : "s are"} old enough for the next bucket.
+              <strong>{aging.items.length}</strong> bid{aging.items.length === 1 ? " is" : "s are"} due to move.
               <span className="field-help" style={{ marginLeft: 8 }}>
                 {aging.enabled ? "Automatic moves are on: they go every morning." : "Automatic moves are off."}
                 {aging.last_run ? ` Last run ${fmtDay(new Date(aging.last_run.at).toLocaleDateString("en-CA"))}: ${aging.last_run.moved.length} moved${aging.last_run.failed.length ? `, ${aging.last_run.failed.length} failed` : ""}.` : ""}
@@ -150,7 +150,7 @@ export default function BidBoard({ user, access, assignableUsers = [], onNotific
           {agingOpen && (
             <>
               <table className="data-table" style={{ marginTop: 10 }}>
-                <thead><tr><th>Bid</th><th>Now</th><th>Moves to</th><th className="num">Days</th><th>Counted</th></tr></thead>
+                <thead><tr><th>Bid</th><th>Now</th><th>Moves to</th><th className="num">Days</th><th>Why</th></tr></thead>
                 <tbody>
                   {aging.items.map((it) => (
                     <tr key={it.id} style={{ cursor: "pointer" }} onClick={() => setSelectedId(it.id)}>
@@ -158,7 +158,7 @@ export default function BidBoard({ user, access, assignableUsers = [], onNotific
                       <td>{STAGE_LABELS[it.from]}</td>
                       <td>{STAGE_LABELS[it.to]}</td>
                       <td className="num">{it.days}</td>
-                      <td className="row-secondary">{it.basis}</td>
+                      <td className="row-secondary">{it.why || it.basis}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -169,7 +169,7 @@ export default function BidBoard({ user, access, assignableUsers = [], onNotific
                 </div>
               )}
               <div className="field-help" style={{ marginTop: 8 }}>
-                The clock starts at submission: at 30 days a bid moves to Active (30-60 days), at 60 to Active (60-90+ days), at 120 to On Hold (120 days+), where it stays until moved by hand. A bid someone moves back gets a full stay in that bucket first.
+                After its 30 days in Submitted, a Tier A bid, or a priority client's bid marked Priority, goes to Watch List instead, once. For the rest, the clock starts at submission: at 30 days a bid moves to Active (30-60 days), at 60 to Active (60-90+ days), at 120 to On Hold (120 days+), where it stays until moved by hand. A bid someone moves back gets a full stay in that bucket first.
                 {aging.unknown_age > 0 ? ` ${aging.unknown_age} bids have no age yet (they fill in on the next scan).` : ""}
               </div>
             </>
@@ -202,10 +202,10 @@ export default function BidBoard({ user, access, assignableUsers = [], onNotific
                     onClick={() => setSelectedId(bid.id)}
                   >
                     <div className="pipeline-card-title">
-                      {bid.company_hot_lead && <span className="hot-lead-flame">🔥 </span>}
+                      {bid.stage === "delayed" && <span className="hot-lead-flame" title="On Watch List">🔥 </span>}
                       {bid.project_name}
                     </div>
-                    <div className="pipeline-card-company">{bid.company_name || "—"}</div>
+                    <div className="pipeline-card-company">{bid.company_name || "—"}{bid.company_hot_lead && bid.client_priority !== false ? " · priority client" : ""}</div>
                     {["missing", "not_in_directory"].includes(bid.procore_contact_state) && ["estimating", "bid_submitted", "accepted", "in_progress", "delayed"].includes(bid.stage) && (
                       <div style={{ fontSize: 10, color: "var(--yellow)", marginBottom: 4 }} title="Follow-ups need a primary contact who is a person in the Procore directory">
                         ⚠ {bid.procore_contact_state === "missing" ? "No primary contact" : "Contact not in directory"}

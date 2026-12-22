@@ -60,6 +60,7 @@ import { procoreBidShape, procoreWriteStatus } from "./procore.js";
 import { AGEING_RULES, ageBid, submittedDateOnMove } from "./ageing.js";
 import { NOTE_MAX, procoreText, pullNotes, sendNote } from "./notes.js";
 import { FLAG_NAMES, flagProblem, flagStage } from "./flags.js";
+import { isPriorityBid, nextMove, readChoice } from "./priority.js";
 import { procoreCheck, procoreWebhookRemove, procoreWebhookSetup, procoreWebhookStatus } from "./procore.js";
 
 // ---------------------------------------------------------------------------
@@ -581,14 +582,10 @@ async function getCrmSettings(sql) {
   };
 }
 
-// A priority bid (Ben, 2026-10-26): SCOUT scored it Tier A, or its client is a priority client, or
-// someone flagged this bid by hand. Priority bids are chased on the shorter cadence.
-function isPriorityBid(bid, companyHotLead) {
-  return Boolean(bid.priority_bid) || bid.client_award_status === "awarded" || bid.scout_tier === "A" || Boolean(companyHotLead);
-}
+// Priority bids are chased on the shorter cadence. The rule itself is in priority.js.
 async function bidPriority(sql, bid) {
-  if (bid.priority_bid || bid.client_award_status === "awarded" || bid.scout_tier === "A") return true;
-  if (!bid.company_id) return false;
+  if (isPriorityBid(bid, false)) return true;
+  if (!bid.company_id || bid.client_priority === false) return false;
   const [c] = await sql`select hot_lead, blacklisted from companies where id = ${bid.company_id}`;
   return Boolean(c && c.hot_lead && !c.blacklisted);
 }
@@ -751,6 +748,9 @@ async function handleScoutIntake(request, sql) {
     netsuite_customer_id: body.ns_customer_id ?? recIds.ns_customer_id,
   });
 
+  // SCOUT asks, for a priority client's bid only, whether this one is Priority (Ben, 2026-12-22).
+  const clientPriority = company.hot_lead && !company.blacklisted ? readChoice(body.client_priority) : null;
+
   let contactRow = null;
   if (contact && contact.email) {
     const existingContact = await sql`
@@ -784,6 +784,7 @@ async function handleScoutIntake(request, sql) {
         scout_score = ${scout_score ?? existingBid[0].scout_score},
         scout_tier = ${scout_tier ?? existingBid[0].scout_tier},
         hot_lead_applied = ${Boolean(hot_lead_applied)},
+        client_priority = coalesce(${clientPriority}::boolean, client_priority),
         no_bid_reason = ${no_bid_reason ?? existingBid[0].no_bid_reason},
         override_reason = ${overrideReason ?? existingBid[0].override_reason},
         override_approver = ${overrideApprover ?? existingBid[0].override_approver},
@@ -798,12 +799,12 @@ async function handleScoutIntake(request, sql) {
       insert into bids (
         rfq_ref, project_name, company_id, contact_id, qualification_result,
         scout_score, scout_tier, hot_lead_applied, no_bid_reason, bid_due_date, stage,
-        procore_bid_board_id, next_action_date, override_reason, override_approver, disqualifiers
+        procore_bid_board_id, next_action_date, override_reason, override_approver, client_priority, disqualifiers
       ) values (
         ${rfq_ref}, ${project_name}, ${company.id}, ${contactRow ? contactRow.id : null}, ${qualification_result || "pending_review"},
         ${scout_score ?? null}, ${scout_tier ?? null}, ${Boolean(hot_lead_applied)}, ${storedNoBidReason}, ${bid_due_date ?? null}, ${initialStage},
-        ${procore_bid_board_id ?? null}, ${autoFollowUpDate(cadenceFor(settings, scout_tier === "A" || Boolean(company.hot_lead && !company.blacklisted)), initialStage, null)},
-        ${overrideReason}, ${overrideApprover}, coalesce(${disqualifiers}::jsonb, '[]'::jsonb)
+        ${procore_bid_board_id ?? null}, ${autoFollowUpDate(cadenceFor(settings, isPriorityBid({ scout_tier, client_priority: clientPriority }, company.hot_lead && !company.blacklisted)), initialStage, null)},
+        ${overrideReason}, ${overrideApprover}, ${clientPriority}, coalesce(${disqualifiers}::jsonb, '[]'::jsonb)
       ) returning *`;
     await sql`insert into bid_stage_history (bid_id, from_stage, to_stage, changed_by, note)
       values (${bid.id}, null, ${initialStage}, 'system', 'Created from SCOUT intake')`;
@@ -2202,7 +2203,7 @@ async function handleFollowupDashboard(env, sql, user) {
   const settings = await getCrmSettings(sql);
   const bids = await sql`
     select b.id, b.project_name, b.stage, b.owner_username, b.estimator_username, b.next_action_date, b.created_at,
-      b.chase_slowed, (b.priority_bid or b.client_award_status = 'awarded' or b.scout_tier = 'A' or (coalesce(c.hot_lead, false) and not coalesce(c.blacklisted, false))) as priority,
+      b.chase_slowed, (b.client_award_status = 'awarded' or b.client_priority is true or (b.client_priority is not false and (b.scout_tier is not distinct from 'A' or (coalesce(c.hot_lead, false) and not coalesce(c.blacklisted, false))))) as priority,
       (b.stage = 'estimating') as estimating_hold,
       c.name as company_name, c.region as company_region, c.province as company_province
     from bids b left join companies c on c.id = b.company_id
@@ -2679,9 +2680,11 @@ async function handleBidDetail(id, sql, user) {
   const helpRequests = await sql`select id, from_user, to_user, note, status, created_at from bid_help_requests where bid_id = ${id} and status = 'open' order by created_at`;
   const notes = await loadNotes(sql, id);
   const priorityReasons = [];
-  if (rows[0].scout_tier === "A") priorityReasons.push("SCOUT scored it Tier A");
-  if (rows[0].company_hot_lead && !rows[0].company_blacklisted) priorityReasons.push("the client is a priority client");
-  if (rows[0].priority_bid) priorityReasons.push("flagged as a priority bid");
+  if (rows[0].client_priority !== false) {
+    if (rows[0].scout_tier === "A") priorityReasons.push("SCOUT scored it Tier A");
+    if (rows[0].company_hot_lead && !rows[0].company_blacklisted) priorityReasons.push("the client is a priority client");
+    else if (rows[0].client_priority) priorityReasons.push("it was marked Priority");
+  }
   if (rows[0].client_award_status === "awarded") priorityReasons.push("the client reports the project awarded");
   return json({
     bid: { ...rows[0], priority_reasons: priorityReasons },
@@ -3329,30 +3332,21 @@ async function handleHelpResolve(id, request, sql, user) {
   return json({ ok: true });
 }
 
-// A priority bid by hand (Ben, 2026-10-26): chased on the shorter priority cadence until the flag is cleared.
-async function handlePriorityToggle(bidId, request, sql, user) {
+// For a priority client's bid only: is this one Priority? SCOUT asks when the bid is submitted; this is how to answer or
+// change it afterwards (Ben, 2026-12-22). It replaced the "priority bid" tick, which nobody used.
+async function handleClientPriority(bidId, request, sql, user) {
   const body = await parseBody(request);
-  const [bid] = await sql`select * from bids where id = ${bidId}`;
+  const [bid] = await sql`select b.*, c.hot_lead, c.blacklisted from bids b left join companies c on c.id = b.company_id where b.id = ${bidId}`;
   if (!bid) return json({ error: "bid_not_found" }, 404);
   const denied = await bidAccess(sql, user, bid);
   if (denied) return denied;
-  const tooEarly = noFollowups(bid);
-  if (tooEarly) return tooEarly;
-  const flag = Boolean(body.priority_bid);
-  let next = bid.next_action_date ? dayOf(bid.next_action_date) : null;
-  if (flag && !["complete", "lost", "no_bid"].includes(bid.stage)) {
-    const settings = await getCrmSettings(sql);
-    const days = settings.priorityCadence[bid.stage];
-    if (days) {
-      const soonest = new Date(userToday(user) + "T00:00:00Z");
-      soonest.setUTCDate(soonest.getUTCDate() + days);
-      const soon = soonest.toISOString().slice(0, 10);
-      if (!next || next > soon) next = soon;
-    }
-  }
-  await sql`update bids set priority_bid = ${flag}, next_action_date = ${next}, updated_at = now() where id = ${bidId}`;
-  await sql`insert into bid_followup_events (bid_id, kind, reason, by_username) values (${bidId}, 'priority', ${flag ? "Flagged as a priority bid" : "Priority flag removed"}, ${user.username})`;
-  return json({ ok: true, priority_bid: flag, next_action_date: next });
+  if (["complete", "lost", "no_bid"].includes(bid.stage)) return json({ error: "closed_bid", detail: "This bid is already closed." }, 422);
+  if (!bid.hot_lead || bid.blacklisted) return json({ error: "not_priority_client", detail: "Only a priority client's bid can be marked Priority or Not Priority." }, 422);
+  const choice = readChoice(body.client_priority);
+  if (choice === null) return json({ error: "bad_choice", detail: "Pick Priority or Not Priority. If you don't see that choice, refresh the page." }, 400);
+  await sql`update bids set client_priority = ${choice}, updated_at = now() where id = ${bidId}`;
+  await sql`insert into bid_followup_events (bid_id, kind, reason, by_username) values (${bidId}, 'priority', ${choice ? "Marked Priority" : "Marked Not Priority"}, ${user.username})`;
+  return json({ ok: true, client_priority: choice });
 }
 
 // An owner moves a bid's follow-up date because the client asked (Ben, 2026-10-26). A reason is
@@ -3436,7 +3430,16 @@ async function handleAwardStatus(bidId, request, sql, env, user) {
   }
 
   let next = bid.next_action_date ? dayOf(bid.next_action_date) : null;
+  let movedTo = null;
   if (status === "awarded") {
+    // Our client won it: straight to Watch List, in Procore first (estimators, 2026-12-22). If Procore refuses, nothing is set.
+    if (bid.stage !== "delayed") {
+      if (!canMoveStages(user) && bid.stage === "estimating") return forbidden("This bid is still with the estimating team (Submitted, 30 days). Ask an estimator to mark it awarded.");
+      const req = new Request("https://crm.invalid/stage", { method: "POST", body: JSON.stringify({ to_stage: "delayed", note: "The client was awarded the project" }) });
+      const moved = await handleBidStageChange(bidId, req, sql, env, user, { closeOut: true });
+      if (!moved.ok) return moved;
+      bid.stage = movedTo = "delayed";
+    }
     // Chased on the priority schedule from now: pull the next follow-up in if it is further away than that.
     const settings = await getCrmSettings(sql);
     const days = settings.priorityCadence[bid.stage];
@@ -3449,8 +3452,8 @@ async function handleAwardStatus(bidId, request, sql, env, user) {
   }
   await sql`update bids set client_award_status = ${status}, next_action_date = ${next}, updated_at = now() where id = ${bidId}`;
   const label = { unknown: "Unknown", no_decision: "No decision", awarded: "Awarded" }[status];
-  await note(status === "awarded" ? "Client award status: Awarded. This bid is now chased on the priority schedule." : `Client award status: ${label}`);
-  return json({ ok: true, client_award_status: status, next_action_date: next });
+  await note(status === "awarded" ? "Client award status: Awarded. This bid is on Watch List and chased on the priority schedule." : `Client award status: ${label}`);
+  return json({ ok: true, client_award_status: status, next_action_date: next, moved_to: movedTo });
 }
 
 // ---------------------------------------------------------------------------
@@ -3541,7 +3544,8 @@ async function ageingState(sql) {
 // Every bid old enough for the next bucket, oldest first. The preview and the daily run use this same list.
 async function ageingPlan(sql) {
   const rows = await sql`
-    select b.id, b.project_name, b.stage, b.procore_bid_board_id, b.client_award_status, c.name as company_name,
+    select b.id, b.project_name, b.stage, b.procore_bid_board_id, b.client_award_status, b.client_priority, b.scout_tier, c.name as company_name,
+      exists (select 1 from bid_stage_history w where w.bid_id = b.id and (w.from_stage = 'delayed' or w.to_stage = 'delayed')) as been_watched,
       to_char(b.submitted_date, 'YYYY-MM-DD') as submitted, to_char(b.bid_due_date, 'YYYY-MM-DD') as due,
       to_char(b.procore_status_changed_at at time zone 'America/Toronto', 'YYYY-MM-DD') as entered,
       to_char(b.procore_submitted_date, 'YYYY-MM-DD') as date_submitted,
@@ -3556,10 +3560,11 @@ async function ageingPlan(sql) {
   let unknownAge = 0;
   for (const b of rows) {
     const r = ageBid(b, today);
-    if (!r.basis) { unknownAge++; continue; }
-    if (r.due) items.push({ id: b.id, board_id: b.procore_bid_board_id, project_name: b.project_name, company_name: b.company_name, from: b.stage, to: r.to, basis: r.basis, days: r.days, submitted: r.submitted, client_awarded: b.client_award_status === "awarded" });
+    const move = nextMove(b, r);
+    if (!r.basis && !move) { unknownAge++; continue; }
+    if (move) items.push({ id: b.id, board_id: b.procore_bid_board_id, project_name: b.project_name, company_name: b.company_name, from: b.stage, to: move.to, why: move.why, basis: r.basis, days: r.days, submitted: r.submitted, client_awarded: b.client_award_status === "awarded" });
   }
-  items.sort((x, y) => y.days - x.days);
+  items.sort((x, y) => (y.days ?? 0) - (x.days ?? 0));
   return { items, checked: rows.length, unknown_age: unknownAge };
 }
 
@@ -3643,7 +3648,7 @@ async function runAgeing(env, sql, { limit = AGEING_MOVES_PER_RUN, by = "daily r
         submitted_date = coalesce(submitted_date, ${it.submitted}::date), next_action_date = ${next}, updated_at = now()
       where id = ${it.id}`;
     await sql`insert into bid_stage_history (bid_id, from_stage, to_stage, changed_by, note)
-      values (${it.id}, ${it.from}, ${it.to}, 'system', ${`Moved automatically: ${it.days} days ${it.basis}`})`;
+      values (${it.id}, ${it.from}, ${it.to}, 'system', ${`Moved automatically: ${it.why || `${it.days} days ${it.basis}`}`})`;
     out.moved.push(line);
   }
   out.left = Math.max(0, items.length - out.moved.length - out.skipped.length - out.failed.length);
@@ -3737,9 +3742,9 @@ async function handleFollowupsList(url, sql, user) {
   const rows = await sql`
     select b.*, c.name as company_name, c.hot_lead as company_hot_lead, ct.email as contact_email,
       ct.first_name as contact_first_name, ct.last_name as contact_last_name,
-      (b.priority_bid or b.client_award_status = 'awarded' or b.scout_tier = 'A' or (coalesce(c.hot_lead, false) and not coalesce(c.blacklisted, false))) as priority,
+      (b.client_award_status = 'awarded' or b.client_priority is true or (b.client_priority is not false and (b.scout_tier is not distinct from 'A' or (coalesce(c.hot_lead, false) and not coalesce(c.blacklisted, false))))) as priority,
       (b.stage = 'estimating') as estimating_hold,
-      (coalesce(c.hot_lead, false) and not coalesce(c.blacklisted, false)) as hot_client,
+      (coalesce(c.hot_lead, false) and not coalesce(c.blacklisted, false) and b.client_priority is not false) as hot_client,
       c.province as company_province,
       m.last_email_at, m.last_call_at, m.last_contact_at, m.unanswered,
       n.body as latest_note, n.created_at as latest_note_at, coalesce(nc.n, 0) as note_count
@@ -4657,6 +4662,10 @@ SELF_MIGRATIONS.push({
   ],
 });
 SELF_MIGRATIONS.push({
+  id: "045_client_priority",
+  statements: [`alter table bids add column if not exists client_priority boolean`],
+});
+SELF_MIGRATIONS.push({
   // How often the shared SCOUT key is still used, per route per day (see noteKeyUse).
   id: "042_service_key_use",
   statements: [`create table if not exists service_key_use (route text not null, day date not null, hits integer not null default 0, last_at timestamptz, primary key (route, day))`],
@@ -5175,7 +5184,7 @@ export async function runBidBoardSync(env, sql, { mode = "auto", dry = false } =
 // ---------------------------------------------------------------------------
 async function untouchedImportedCopy(sql, copy) {
   if (!String(copy.rfq_ref || "").startsWith("PROCORE-")) return false;
-  if ((copy.client_award_status || "unknown") !== "unknown" || copy.priority_bid || copy.flag) return false;
+  if ((copy.client_award_status || "unknown") !== "unknown" || copy.priority_bid || copy.flag || copy.client_priority != null) return false;
   const [r] = await sql`select
       exists (select 1 from bid_notes x where x.bid_id = ${copy.id} and x.source = 'crm') as notes,
       exists (select 1 from bid_stage_history h where h.bid_id = ${copy.id} and h.note = 'Imported from the Procore Bid Board (created there directly)') as imported,
@@ -5215,7 +5224,7 @@ async function rfqCleanup(sql, { dry, by }) {
   const rfq = await sql`
     select b.*, (select r.procore_bid_id from scout_runs r where r.bid_id = b.id and r.procore_bid_id is not null order by r.received_at desc limit 1) as log_id
     from bids b where b.stage = 'rfq' and b.procore_bid_board_id is null order by b.created_at`;
-  const all = await sql`select id, rfq_ref, project_name, stage, procore_bid_board_id, client_award_status, priority_bid, flag from bids`;
+  const all = await sql`select id, rfq_ref, project_name, stage, procore_bid_board_id, client_award_status, priority_bid, flag, client_priority from bids`;
   const byBoard = new Map(all.filter((b) => b.procore_bid_board_id).map((b) => [String(b.procore_bid_board_id), b]));
   const nameKey = (b) => nsNorm(b.project_name || "");
   const out = { dry, attached: [], merged: [], review: [], not_on_board_by_choice: 0, unresolved: [] };
@@ -5632,7 +5641,7 @@ async function handleRequest(request, env) {
         if (isUuid(parts[1]) && parts[2] === "chase" && request.method === "POST") return withRefresh(await handleChase(parts[1], request, env, sql, auth.user));
         if (isUuid(parts[1]) && parts[2] === "flag" && request.method === "POST") return withRefresh(await handleBidFlag(parts[1], request, sql, env, auth.user));
         if (isUuid(parts[1]) && parts[2] === "notes" && request.method === "POST") return withRefresh(await handleNoteCreate(parts[1], request, sql, env, auth.user));
-        if (isUuid(parts[1]) && parts[2] === "priority" && request.method === "POST") return withRefresh(await handlePriorityToggle(parts[1], request, sql, auth.user));
+        if (isUuid(parts[1]) && parts[2] === "priority" && request.method === "POST") return withRefresh(await handleClientPriority(parts[1], request, sql, auth.user));
       }
 
       if (parts[0] === "notifications") {

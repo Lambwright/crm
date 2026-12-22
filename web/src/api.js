@@ -146,7 +146,7 @@ export const api = {
   lostReasons: () => request(`/lost-reasons`),
   addLostReason: (label, description) => request(`/lost-reasons`, { method: "POST", body: { label, description } }),
   setLostReasonActive: (id, active) => request(`/lost-reasons/${id}`, { method: "PATCH", body: { active } }),
-  setBidPriority: (bidId, flag) => request(`/bids/${bidId}/priority`, { method: "POST", body: { priority_bid: flag } }),
+  setClientPriority: (bidId, choice) => request(`/bids/${bidId}/priority`, { method: "POST", body: { client_priority: choice } }),
   resolveHelp: (helpId, status) => request(`/followups/help/${helpId}/resolve`, { method: "POST", body: { status } }),
   getFollowupCounts: () => request(`/followups/counts`),
   // The client's real contacts from Procore's Directory (CRM asks at most weekly per company unless forced)

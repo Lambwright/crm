@@ -230,7 +230,7 @@ function Card({ bid, today, nameOf, open, onToggle, onChanged, onEmail, onCall, 
     <div className={"fu-card" + (flag ? " flagged" : "") + (flag?.important ? " important" : "")} style={flag ? { "--fl": flag.rgb } : undefined}>
       <button type="button" className="fu-row fu-grid" aria-expanded={open} onClick={onToggle}>
         <span className="fu-main" style={{ minWidth: 0 }}>
-          <span className="fu-name">{bid.priority && flag?.key !== "hot" ? "🔥 " : ""}{bid.project_name}</span>
+          <span className="fu-name">{bid.stage === "delayed" ? "🔥 " : ""}{bid.project_name}</span>
           <span className="row-secondary" style={{ display: "block" }}>
             {flag && !flag.plain && <><span className="fu-flag">{flagLabel(bid)}</span> · </>}
             {STAGE_LABELS[bid.stage]} · {bid.company_name || "no client"}
