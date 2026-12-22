@@ -3802,8 +3802,9 @@ async function reconcileBoardRows(sql, rows, { dry = false, importNew = false } 
     if (open.length) {
       const vals = []; const params = []; let i = 1;
       for (const r of open) { vals.push("($" + (i++) + "::text, $" + (i++) + "::timestamptz, $" + (i++) + "::timestamptz)"); params.push(r.id, r.status_changed_at, r.due_date || null); }
-      // Also fills in the bid due date from Procore when CRM has none (never overwrites one someone typed).
-      await sql.query("update bids b set procore_status_changed_at = v.d, bid_due_date = coalesce(b.bid_due_date, v.due::date) from (values " + vals.join(", ") + ") as v(pid, d, due) where b.procore_bid_board_id = v.pid and (b.procore_status_changed_at is distinct from v.d or (b.bid_due_date is null and v.due is not null))", params);
+      // Procore's bid due date wins over CRM's (2026-12-22): SCOUT's email reader sometimes picked the wrong year before
+      // 2026-12-16, and estimating keeps the date current in Procore.
+      await sql.query("update bids b set procore_status_changed_at = v.d, bid_due_date = coalesce(v.due::date, b.bid_due_date) from (values " + vals.join(", ") + ") as v(pid, d, due) where b.procore_bid_board_id = v.pid and (b.procore_status_changed_at is distinct from v.d or (v.due is not null and b.bid_due_date is distinct from v.due::date))", params);
     }
   }
   // Bids imported from the board in the last few days were stamped with the import time; Procore's own created date is

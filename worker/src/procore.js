@@ -197,7 +197,17 @@ export async function procoreBidShape(env, id) {
   const primary_contact_shape = pc && typeof pc === "object" ? { keys: Object.keys(pc), id: pc.id ?? null, id_type: typeof pc.id } : pc === null || pc === undefined ? null : { scalar_type: typeof pc, value: typeof pc === "string" ? pc.slice(0, 6) + "…" : pc };
   const objects = {};
   for (const [k, v] of Object.entries(rec)) if (v && typeof v === "object" && !/contact|email|phone|user/i.test(k)) objects[k] = Array.isArray(v) ? `[array of ${v.length}]` : Object.fromEntries(Object.entries(v).filter(([, x]) => x == null || ["string", "number", "boolean"].includes(typeof x)).map(([a, x]) => [a, typeof x === "string" ? x.slice(0, 80) : x]));
-  return { ok: true, scalars, objects, primary_contact_shape, rate: r.rate };
+  // Custom fields such as "Date Submitted (Bid Board Only)": how they come back. Only dates and field names are shown.
+  const custom = [];
+  const walk = (v, path, depth) => {
+    if (custom.length >= 80 || depth > 5 || v == null) return;
+    if (typeof v === "object") { for (const [k, x] of Object.entries(v)) walk(x, path ? `${path}.${k}` : k, depth + 1); return; }
+    const leaf = path.split(".").pop();
+    const isDate = typeof v === "string" && /^\d{4}-\d{2}-\d{2}/.test(v);
+    custom.push({ path, value: isDate || /^(label|name|id|data_type|type)$/i.test(leaf) ? String(v).slice(0, 60) : typeof v });
+  };
+  for (const [k, v] of Object.entries(rec)) if (/custom|field|submitted|follow/i.test(k)) walk(v, k, 0);
+  return { ok: true, keys: Object.keys(rec), custom, scalars, objects, primary_contact_shape, rate: r.rate };
 }
 
 // ---------------------------------------------------------------------------

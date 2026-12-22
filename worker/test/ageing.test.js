@@ -32,6 +32,9 @@ describe("ageBid", () => {
   it("ignores the board re-sort of Nov 18 as a move back", () => {
     expect(go({ stage: "bid_submitted", submitted: ago(125), last_from: "in_progress", last_moved: "2026-11-18" })).toBe("in_progress");
   });
+  it("ignores a due date from before the bid existed (wrong year)", () => {
+    expect(ageBid({ stage: "bid_submitted", due: "2025-10-09", created: "2026-10-05" }, T)).toMatchObject({ basis: "since it was created", days: 78, to: "accepted" });
+  });
   it("falls back to the created date, and leaves a bid with no dates alone", () => {
     expect(go({ stage: "bid_submitted", entered: "2026-11-18", created: ago(150) })).toBe("in_progress");
     expect(go({ stage: "bid_submitted", due: ago(40), created: ago(150) })).toBe(null);

@@ -29,7 +29,8 @@ export function ageBid(b, today) {
   let start = null, basis = null, submitted = null;
   if (b.submitted) { start = b.submitted; basis = "since submitted"; }
   else if (b.stage === "estimating" && b.entered && b.entered >= ENTRY_TRUSTED_FROM) { start = submitted = b.entered; basis = "since it entered Submitted"; }
-  else if (b.due && b.due < today) { start = b.due; basis = "since the bid due date"; }
+  // A due date before the bid even existed is a typing or reading mistake (a wrong year), so it isn't used.
+  else if (b.due && b.due < today && !(b.created && daysBetween(b.due, b.created) > 1)) { start = b.due; basis = "since the bid due date"; }
   // Last resort (Ben, 2026-12-22). It runs a little early, since a bid is created before it is quoted; for bids from the
   // first Procore import it is the due date itself.
   else if (b.created) { start = b.created; basis = "since it was created"; }
