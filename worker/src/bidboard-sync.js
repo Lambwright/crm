@@ -28,6 +28,7 @@ export function toRow(rec) {
     customer_company_id: rec.customer_company?.id ? String(rec.customer_company.id) : null,
     project_id: rec.project_id ? String(rec.project_id) : null,
     total: Number.isFinite(total) && total > 0 ? total : null,
+    notes: Number.isInteger(rec?.stats?.total_notes) ? rec.stats.total_notes : null,
     due_date: rec.due_date || null,
     created_at: rec.created_on || null, // Procore calls it created_on
     status_changed_at: rec.last_status_change || null, // when it entered its current bucket

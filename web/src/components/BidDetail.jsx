@@ -3,6 +3,7 @@ import { api, buildMailto } from "../api.js";
 import Loading from "./Loading.jsx";
 import ProcoreContacts from "./ProcoreContacts.jsx";
 import ScoutRecord from "./ScoutRecord.jsx";
+import { BidNotes, FlagPicker } from "./BidFlagNotes.jsx";
 import { buildFollowUpDraft, variantCount } from "../followupTemplates.js";
 import { HANDOFF_STATUS_LABELS, NOT_PROCORE_BUCKETS, STAGE_LABELS, STAGE_MOVES_ENABLED, STAGE_ORDER, STAGE_REQUIREMENTS } from "../stages.js";
 
@@ -10,7 +11,7 @@ const CONTACT_LABEL = { call: "Phone call", meeting: "In person", text: "Text / 
 const AWARD_LABELS = { unknown: "Unknown", no_decision: "No decision", awarded: "Awarded", not_awarded: "Not awarded" };
 const CONTACT_ICON = { call: "📞", meeting: "🤝", text: "💬", other: "•" };
 
-export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, assignableUsers = [], initialToStage, autoHandoffOnComplete, can }) {
+export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, assignableUsers = [], initialToStage, initialTab, autoHandoffOnComplete, can }) {
   const [data, setData] = useState(null);
   const [error, setError] = useState(null);
   // Set when a kanban drag-and-drop landed on a stage that needs required
@@ -27,7 +28,7 @@ export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, 
   );
   const [expandedEmailId, setExpandedEmailId] = useState(null);
   // Which tab of the pop-out is showing: the follow-up itself, a call or other contact, the SCOUT record, or the details.
-  const [tab, setTab] = useState("followup");
+  const [tab, setTab] = useState(initialTab || "followup");
   const [other, setOther] = useState({ contact_type: "call", direction: "outbound", spoke_with: "", body: "", next_date: "" });
   // "Is this client answering you?" after the 4th unanswered contact
   const [chasePrompt, setChasePrompt] = useState(null);
@@ -475,6 +476,9 @@ export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, 
               </span>
             </div>
             {!closed && (
+              <div className="kv"><span className="kv-label">Flag</span><span className="kv-value"><FlagPicker bid={bid} onDone={() => { load(); onChanged?.(); }} /></span></div>
+            )}
+            {!closed && (
               <div className="kv"><span className="kv-label">Priority bid</span><span className="kv-value"><label style={{ display: "flex", gap: 6, alignItems: "center" }}><input type="checkbox" checked={Boolean(bid.priority_bid)} disabled={busy} onChange={togglePriority} /> flag by hand</label></span></div>
             )}
           </div>
@@ -562,6 +566,9 @@ export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, 
             )}
           </div>
         ))}
+        </div>
+        <div className="card" style={{ marginBottom: 14 }}>
+          <BidNotes bid={bid} notes={data.notes || []} onSaved={(notes) => { setData((d) => ({ ...d, notes })); onChanged?.(); }} />
         </div>
         <div className="field-row" style={{ marginBottom: 6 }}>
           <div className="field">

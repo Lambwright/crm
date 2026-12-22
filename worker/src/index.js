@@ -58,6 +58,8 @@ import { readBoardPages, readOneBid, readDateSubmitted, paceProcore, toRow, isAc
 import { procoreConfigured } from "./procore.js";
 import { procoreBidShape, procoreWriteStatus } from "./procore.js";
 import { AGEING_RULES, ageBid, submittedDateOnMove } from "./ageing.js";
+import { NOTE_MAX, procoreText, pullNotes, sendNote } from "./notes.js";
+import { FLAG_NAMES, flagProblem, flagStage } from "./flags.js";
 import { procoreCheck, procoreWebhookRemove, procoreWebhookSetup, procoreWebhookStatus } from "./procore.js";
 
 // ---------------------------------------------------------------------------
@@ -545,8 +547,11 @@ const userToday = (user) => todayIn(user && user.timezone);
 function autoFollowUpDate(cadenceDays, stage, existingDateStr, { force = false, factor = 1, today = todayIso() } = {}) {
   if (NO_FOLLOWUP_STAGES.includes(stage)) return null; // nothing to follow up before a quote is out
   const cadence = cadenceDays[stage];
-  if (!cadence) return existingDateStr ?? null;
-  if (!force && existingDateStr && existingDateStr >= today) return existingDateStr;
+  // The database hands dates back as Date objects, which never compare as later than a "YYYY-MM-DD" string: every stage
+  // move used to throw away a follow-up date that was still ahead (found 2026-12-22).
+  const existing = existingDateStr ? dayOf(existingDateStr) : null;
+  if (!cadence) return existing;
+  if (!force && existing && existing >= today) return existing;
   const next = new Date(today + "T00:00:00Z");
   next.setUTCDate(next.getUTCDate() + Math.ceil(cadence * factor));
   return next.toISOString().slice(0, 10);
@@ -2672,6 +2677,7 @@ async function handleBidDetail(id, sql, user) {
   const [{ n: runCount }] = await sql`select count(*)::int as n from scout_runs where bid_id = ${id}`;
   const followupEvents = await sql`select id, kind, from_date, to_date, from_user, to_user, reason, by_username, created_at from bid_followup_events where bid_id = ${id} order by created_at desc limit 20`;
   const helpRequests = await sql`select id, from_user, to_user, note, status, created_at from bid_help_requests where bid_id = ${id} and status = 'open' order by created_at`;
+  const notes = await loadNotes(sql, id);
   const priorityReasons = [];
   if (rows[0].scout_tier === "A") priorityReasons.push("SCOUT scored it Tier A");
   if (rows[0].company_hot_lead && !rows[0].company_blacklisted) priorityReasons.push("the client is a priority client");
@@ -2679,7 +2685,7 @@ async function handleBidDetail(id, sql, user) {
   if (rows[0].client_award_status === "awarded") priorityReasons.push("the client reports the project awarded");
   return json({
     bid: { ...rows[0], priority_reasons: priorityReasons },
-    stage_history: history, emails, followup_events: followupEvents, help_requests: helpRequests,
+    notes, stage_history: history, emails, followup_events: followupEvents, help_requests: helpRequests,
     company_contacts: contacts, scout_latest: runs[0] || null, scout_run_count: runCount,
   });
 }
@@ -3202,6 +3208,117 @@ async function handleChase(bidId, request, env, sql, user) {
   return json({ ok: true, next_action_date: nextDate, unanswered });
 }
 
+// ---------------------------------------------------------------------------
+// Flags and notes on a bid (Ben, 2026-12-22). See flags.js and notes.js.
+// ---------------------------------------------------------------------------
+async function handleBidFlag(bidId, request, sql, env, user) {
+  const body = await parseBody(request);
+  const [bid] = await sql`select * from bids where id = ${bidId}`;
+  if (!bid) return json({ error: "bid_not_found" }, 404);
+  const denied = await bidAccess(sql, user, bid);
+  if (denied) return denied;
+  const tooEarly = noFollowups(bid);
+  if (tooEarly) return tooEarly;
+  if (["complete", "lost", "no_bid"].includes(bid.stage)) return json({ error: "closed_bid", detail: "This bid is already closed." }, 422);
+  const flag = body.flag || null;
+  const problem = flagProblem({ flag, date: body.date, today: userToday(user) });
+  if (problem) return json({ error: "bad_flag", detail: problem }, 400);
+
+  // Awarded without a PO goes to Watch List, in Procore first like any other move. If Procore refuses, nothing is flagged.
+  const to = flagStage(flag, bid.stage);
+  if (to) {
+    if (!canMoveStages(user) && bid.stage === "estimating") return forbidden("This bid is still with the estimating team (Submitted, 30 days). Ask an estimator to flag it.");
+    const req = new Request("https://crm.invalid/stage", { method: "POST", body: JSON.stringify({ to_stage: to, note: "Flagged: " + FLAG_NAMES[flag] }) });
+    const moved = await handleBidStageChange(bidId, req, sql, env, user, { closeOut: true });
+    if (!moved.ok) return moved;
+  }
+  const date = flag === "client_date" ? body.date : null;
+  await sql`update bids set flag = ${flag}, flag_date = ${date}::date, flag_by = ${flag ? user.username : null}, flag_at = ${flag ? new Date().toISOString() : null},
+      next_action_date = coalesce(${date}::date, next_action_date), updated_at = now() where id = ${bidId}`;
+  // Recorded as a date set on purpose, so logging a contact before then doesn't move it.
+  if (date) await sql`insert into bid_followup_events (bid_id, kind, from_date, to_date, reason, by_username)
+    values (${bidId}, 'postpone', ${bid.next_action_date ? dayOf(bid.next_action_date) : null}, ${date}, 'The client said they will know by this date', ${user.username})`;
+  else await sql`insert into bid_followup_events (bid_id, kind, reason, by_username) values (${bidId}, 'priority', ${flag ? "Flagged: " + FLAG_NAMES[flag] : "Flag removed"}, ${user.username})`;
+  return json({ ok: true, flag, flag_date: date, moved_to: to });
+}
+
+const loadNotes = (sql, bidId) => sql`
+  select id, body, source, author, author_name, procore_state, procore_error, created_at from bid_notes
+  where bid_id = ${bidId} and deleted_at is null order by created_at desc limit 200`;
+
+// Runs one Procore call if this hour's allowance and any backoff permit, and counts it. null = not now.
+async function withProcoreBudget(sql, call) {
+  const st = await bbState(sql);
+  const key = new Date().toISOString().slice(0, 13);
+  const used = st.hour?.key === key ? st.hour.calls : 0;
+  if ((st.backoff_until && new Date(st.backoff_until) > new Date()) || used >= BB_HOURLY_CALL_CAP) return null;
+  const r = await call();
+  const now = await bbState(sql);
+  await kvSet(sql, BB_KEY, { ...now, hour: { key, calls: (now.hour?.key === key ? now.hour.calls : 0) + r.calls }, backoff_until: r.backoff_until || now.backoff_until || null });
+  return r;
+}
+
+async function handleNoteCreate(bidId, request, sql, env, user) {
+  const body = await parseBody(request);
+  const [bid] = await sql`select * from bids where id = ${bidId}`;
+  if (!bid) return json({ error: "bid_not_found" }, 404);
+  const denied = await bidAccess(sql, user, bid);
+  if (denied) return denied;
+  const text = String(body.body || "").trim();
+  if (text.length < 2) return json({ error: "note_required", detail: "Write a note first." }, 400);
+  if (text.length > NOTE_MAX) return json({ error: "note_too_long", detail: `Keep a note under ${NOTE_MAX} characters.` }, 400);
+  const who = user.displayName || user.username;
+  const [note] = await sql`insert into bid_notes (bid_id, body, author, author_name, procore_text)
+    values (${bidId}, ${text}, ${user.username}, ${who}, ${procoreText(text, who, userToday(user))}) returning *`;
+  // The note is safe in CRM whatever Procore says; one that can't go now is sent by the hourly scan.
+  if (bid.procore_bid_board_id && !bid.source_archived && procoreConfigured(env).ok) await withProcoreBudget(sql, () => sendNote(env, sql, note, bid.procore_bid_board_id));
+  return json({ notes: await loadNotes(sql, bidId) }, 201);
+}
+
+// Part of the hourly scan: sends notes still waiting, then re-reads the open bids whose note count changed in Procore.
+const NOTE_CALLS_PER_RUN = 80;
+async function syncNotes(env, sql, limit) {
+  const out = { calls: 0, sent: 0, bids_read: 0, changed: 0, stopped: null, backoff_until: null };
+  const step = async (r) => {
+    out.calls += r.calls;
+    if (r.stopped === "rate_limited") { out.stopped = r.stopped; out.backoff_until = r.backoff_until; return false; }
+    if (!(await paceProcore(r.rate))) { out.stopped = "short_window_far"; return false; }
+    return true;
+  };
+  const waiting = await sql`
+    select distinct b.id, b.procore_bid_board_id from bid_notes n join bids b on b.id = n.bid_id
+    where n.procore_state = 'pending' and n.deleted_at is null and n.procore_tries < 12 and n.updated_at < now() - interval '2 minutes'
+      and b.procore_bid_board_id is not null and b.source_archived = false limit 20`;
+  for (const b of waiting) {
+    if (out.calls + 2 > limit) return out;
+    // Read first: a note Procore took without CRM hearing back is found there and not added twice.
+    const pulled = await pullNotes(env, sql, b);
+    if (!(await step(pulled))) return out;
+    if (!pulled.ok) continue;
+    const notes = await sql`select * from bid_notes where bid_id = ${b.id} and procore_state = 'pending' and deleted_at is null and procore_tries < 12 order by created_at`;
+    for (const n of notes) {
+      if (out.calls >= limit) return out;
+      const r = await sendNote(env, sql, n, b.procore_bid_board_id);
+      if (r.ok) out.sent++;
+      if (!(await step(r))) return out;
+    }
+  }
+  const stale = await sql`
+    select id, procore_bid_board_id from bids
+    where stage in ('estimating', 'bid_submitted', 'accepted', 'in_progress', 'delayed') and source_archived = false and procore_bid_board_id is not null
+      and coalesce(procore_notes_total, 0) <> coalesce(procore_notes_read, 0)
+    order by procore_notes_checked_at nulls first limit ${Math.max(0, limit - out.calls)}`;
+  let failures = 0;
+  for (const b of stale) {
+    const r = await pullNotes(env, sql, b);
+    out.bids_read++;
+    out.changed += r.changed || 0;
+    if (!(await step(r))) return out;
+    if (!r.ok && ++failures >= 3) { out.stopped = r.stopped; return out; }
+  }
+  return out;
+}
+
 // Closing a colleague's request without logging a contact ("not needed", or already handled).
 async function handleHelpResolve(id, request, sql, user) {
   const body = await parseBody(request);
@@ -3403,7 +3520,8 @@ async function handleBidProcoreRefresh(bidId, sql, env, user) {
   if (!read.ok) return skip(read.stopped === "rate_limited" ? "busy" : "procore_error");
   const rec = await reconcileBoardRows(sql, [toRow(read.rec)]);
   await saveBidContact(sql, bidId, read.rec);
-  return json({ checked: true, changed: rec.updated > 0 || rec.attached > 0, checked_at: new Date().toISOString() });
+  const notes = await withProcoreBudget(sql, () => pullNotes(env, sql, bid));
+  return json({ checked: true, changed: rec.updated > 0 || rec.attached > 0 || notes?.changed > 0, checked_at: new Date().toISOString() });
 }
 
 // ---------------------------------------------------------------------------
@@ -3431,7 +3549,8 @@ async function ageingPlan(sql) {
       h.from_stage as last_from, to_char(h.changed_at at time zone 'America/Toronto', 'YYYY-MM-DD') as last_moved
     from bids b left join companies c on c.id = b.company_id
     left join lateral (select from_stage, changed_at from bid_stage_history where bid_id = b.id and to_stage = b.stage and from_stage is distinct from to_stage order by changed_at desc limit 1) h on true
-    where b.stage in ('estimating', 'bid_submitted', 'accepted') and b.source_archived = false and b.procore_bid_board_id is not null`;
+    where b.stage in ('estimating', 'bid_submitted', 'accepted') and b.source_archived = false and b.procore_bid_board_id is not null
+      and b.flag is distinct from 'awaiting_po'`;
   const today = todayIso();
   const items = [];
   let unknownAge = 0;
@@ -3518,7 +3637,8 @@ async function runAgeing(env, sql, { limit = AGEING_MOVES_PER_RUN, by = "daily r
       continue;
     }
     refusals = 0;
-    const next = autoFollowUpDate(cadenceFor(settings, await bidPriority(sql, bid)), it.to, bid.next_action_date);
+    // Growing older isn't a contact: an automatic move leaves the follow-up date alone, overdue ones included (Ben, 2026-12-22).
+    const next = bid.next_action_date ? dayOf(bid.next_action_date) : autoFollowUpDate(cadenceFor(settings, await bidPriority(sql, bid)), it.to, null);
     await sql`update bids set stage = ${it.to}, source_status = ${write.statusCode}, procore_status_changed_at = now(),
         submitted_date = coalesce(submitted_date, ${it.submitted}::date), next_action_date = ${next}, updated_at = now()
       where id = ${it.id}`;
@@ -3618,8 +3738,21 @@ async function handleFollowupsList(url, sql, user) {
     select b.*, c.name as company_name, c.hot_lead as company_hot_lead, ct.email as contact_email,
       ct.first_name as contact_first_name, ct.last_name as contact_last_name,
       (b.priority_bid or b.client_award_status = 'awarded' or b.scout_tier = 'A' or (coalesce(c.hot_lead, false) and not coalesce(c.blacklisted, false))) as priority,
-      (b.stage = 'estimating') as estimating_hold
+      (b.stage = 'estimating') as estimating_hold,
+      (coalesce(c.hot_lead, false) and not coalesce(c.blacklisted, false)) as hot_client,
+      c.province as company_province,
+      m.last_email_at, m.last_call_at, m.last_contact_at, m.unanswered,
+      n.body as latest_note, n.created_at as latest_note_at, coalesce(nc.n, 0) as note_count
     from bids b left join companies c on c.id = b.company_id left join contacts ct on ct.id = b.contact_id
+    left join lateral (
+      select max(e.sent_at) filter (where e.contact_type = 'email') as last_email_at,
+        max(e.sent_at) filter (where e.contact_type = 'call') as last_call_at,
+        max(e.sent_at) as last_contact_at,
+        count(*) filter (where e.direction = 'outbound' and e.sent_at > coalesce(
+          (select max(i.sent_at) from bid_emails i where i.bid_id = b.id and i.direction = 'inbound' and i.deleted_at is null), 'epoch'::timestamptz))::int as unanswered
+      from bid_emails e where e.bid_id = b.id and e.deleted_at is null) m on true
+    left join lateral (select x.body, x.created_at from bid_notes x where x.bid_id = b.id and x.deleted_at is null order by x.created_at desc limit 1) n on true
+    left join lateral (select count(*)::int as n from bid_notes x where x.bid_id = b.id and x.deleted_at is null) nc on true
     where b.stage in ('estimating', 'bid_submitted', 'accepted', 'in_progress', 'delayed') and b.source_archived = false
       and (${upcoming}::boolean or b.next_action_date is null or b.next_action_date <= ${userToday(user)}::date)
       and (${mine} = false or b.owner_username = ${user.username}
@@ -3832,10 +3965,19 @@ async function reconcileBoardRows(sql, rows, { dry = false, importNew = false } 
     const open = rows.filter((r) => r.status_changed_at && !r.archived && ["TO_DO", "ESTIMATING", "BID_SUBMITTED", "ACCEPTED", "IN_PROGRESS", "DELAYED"].includes(String(r.status || "").toUpperCase()));
     if (open.length) {
       const vals = []; const params = []; let i = 1;
-      for (const r of open) { vals.push("($" + (i++) + "::text, $" + (i++) + "::timestamptz, $" + (i++) + "::timestamptz)"); params.push(r.id, r.status_changed_at, r.due_date || null); }
+      for (const r of open) { vals.push("($" + (i++) + "::text, $" + (i++) + "::timestamptz, $" + (i++) + "::timestamptz, $" + (i++) + "::numeric, $" + (i++) + "::int)"); params.push(r.id, r.status_changed_at, r.due_date || null, r.total == null ? null : Math.round(r.total * 100) / 100, r.notes ?? null); }
       // Procore's bid due date wins over CRM's (2026-12-22): SCOUT's email reader sometimes picked the wrong year before
       // 2026-12-16, and estimating keeps the date current in Procore.
-      await sql.query("update bids b set procore_status_changed_at = v.d, bid_due_date = coalesce(v.due::date, b.bid_due_date) from (values " + vals.join(", ") + ") as v(pid, d, due) where b.procore_bid_board_id = v.pid and (b.procore_status_changed_at is distinct from v.d or (v.due is not null and b.bid_due_date is distinct from v.due::date))", params);
+      await sql.query("update bids b set procore_status_changed_at = v.d, bid_due_date = coalesce(v.due::date, b.bid_due_date), estimated_value = coalesce(v.total, b.estimated_value), procore_notes_total = coalesce(v.notes, b.procore_notes_total) from (values " + vals.join(", ") + ") as v(pid, d, due, total, notes) where b.procore_bid_board_id = v.pid and ((v.total is not null and b.estimated_value is distinct from v.total) or (v.notes is not null and b.procore_notes_total is distinct from v.notes) or b.procore_status_changed_at is distinct from v.d or (v.due is not null and b.bid_due_date is distinct from v.due::date))", params);
+    }
+  }
+  // A decided bid keeps the value it was decided on; one CRM never had a value for takes Procore's.
+  if (!dry) {
+    const decided = rows.filter((r) => r.total && !r.archived && ["COMPLETE", "LOST"].includes(String(r.status || "").toUpperCase()));
+    if (decided.length) {
+      const vals = []; const params = []; let i = 1;
+      for (const r of decided) { vals.push("($" + (i++) + "::text, $" + (i++) + "::numeric)"); params.push(r.id, Math.round(r.total * 100) / 100); }
+      await sql.query("update bids b set estimated_value = v.total from (values " + vals.join(", ") + ") as v(pid, total) where b.procore_bid_board_id = v.pid and b.estimated_value is null", params);
     }
   }
   // Bids imported from the board in the last few days were stamped with the import time; Procore's own created date is
@@ -4484,6 +4626,37 @@ SELF_MIGRATIONS.push({
   ],
 });
 SELF_MIGRATIONS.push({
+  // Flags on the Follow-ups list, and notes kept in step with the Procore bid (see flags.js and notes.js).
+  id: "044_bid_flags_notes",
+  statements: [
+    `alter table bids add column if not exists flag text`,
+    `alter table bids add column if not exists flag_date date`,
+    `alter table bids add column if not exists flag_by text`,
+    `alter table bids add column if not exists flag_at timestamptz`,
+    `alter table bids add column if not exists procore_notes_total integer`,
+    `alter table bids add column if not exists procore_notes_read integer`,
+    `alter table bids add column if not exists procore_notes_checked_at timestamptz`,
+    `create table if not exists bid_notes (
+      id uuid primary key default gen_random_uuid(),
+      bid_id uuid not null references bids(id) on delete cascade,
+      body text not null,
+      source text not null default 'crm' check (source in ('crm', 'procore')),
+      author text,
+      author_name text,
+      procore_note_id text,
+      procore_text text,
+      procore_state text not null default 'pending' check (procore_state in ('pending', 'sent')),
+      procore_tries integer not null default 0,
+      procore_error text,
+      created_at timestamptz not null default now(),
+      updated_at timestamptz not null default now(),
+      deleted_at timestamptz
+    )`,
+    `create index if not exists bid_notes_bid on bid_notes (bid_id, created_at desc)`,
+    `create unique index if not exists bid_notes_procore on bid_notes (bid_id, procore_note_id) where procore_note_id is not null`,
+  ],
+});
+SELF_MIGRATIONS.push({
   // How often the shared SCOUT key is still used, per route per day (see noteKeyUse).
   id: "042_service_key_use",
   statements: [`create table if not exists service_key_use (route text not null, day date not null, hits integer not null default 0, last_at timestamptz, primary key (route, day))`],
@@ -4978,17 +5151,19 @@ export async function runBidBoardSync(env, sql, { mode = "auto", dry = false } =
   if (!dry && !read.stopped) fill = await fillBidContacts(env, sql, Math.min(CONTACT_FILL_PER_RUN, BB_HOURLY_CALL_CAP - used - read.calls));
   let dates = { calls: 0 };
   if (!dry && !read.stopped && !fill.backoff_until) dates = await fillSubmittedDates(env, sql, Math.min(SUBMITTED_FILL_PER_RUN, BB_HOURLY_CALL_CAP - used - read.calls - fill.calls));
+  let notes = { calls: 0 };
+  if (!dry && !read.stopped && !fill.backoff_until && !dates.backoff_until) notes = await syncNotes(env, sql, Math.min(NOTE_CALLS_PER_RUN, BB_HOURLY_CALL_CAP - used - read.calls - fill.calls - dates.calls));
   const last = {
-    at: now.toISOString(), mode: full ? "full" : "regular", dry, calls: read.calls + fill.calls + dates.calls, contact_calls: fill.calls, submitted_dates: dates, pages_read: read.byPage.size,
+    at: now.toISOString(), mode: full ? "full" : "regular", dry, calls: read.calls + fill.calls + dates.calls + notes.calls, contact_calls: fill.calls, submitted_dates: dates, notes, pages_read: read.byPage.size,
     records, active_records: active, stopped: read.stopped, complete: Boolean(full ? read.ended && !read.stopped : !read.stopped),
     reconcile: rec,
   };
   await kvSet(sql, BB_KEY, {
     ...st, pages,
     last_full_at: full && read.ended && !read.stopped ? now.toISOString() : st.last_full_at,
-    backoff_until: read.backoff_until || fill.backoff_until || dates.backoff_until || null,
+    backoff_until: read.backoff_until || fill.backoff_until || dates.backoff_until || notes.backoff_until || null,
     last_run: last,
-    hour: { key: hourKey, calls: used + read.calls + fill.calls + dates.calls },
+    hour: { key: hourKey, calls: used + read.calls + fill.calls + dates.calls + notes.calls },
   });
   return { ok: !read.stopped, ...last, backoff_until: read.backoff_until || null };
 }
@@ -5000,13 +5175,14 @@ export async function runBidBoardSync(env, sql, { mode = "auto", dry = false } =
 // ---------------------------------------------------------------------------
 async function untouchedImportedCopy(sql, copy) {
   if (!String(copy.rfq_ref || "").startsWith("PROCORE-")) return false;
-  if ((copy.client_award_status || "unknown") !== "unknown" || copy.priority_bid) return false;
+  if ((copy.client_award_status || "unknown") !== "unknown" || copy.priority_bid || copy.flag) return false;
   const [r] = await sql`select
+      exists (select 1 from bid_notes x where x.bid_id = ${copy.id} and x.source = 'crm') as notes,
       exists (select 1 from bid_stage_history h where h.bid_id = ${copy.id} and h.note = 'Imported from the Procore Bid Board (created there directly)') as imported,
       exists (select 1 from bid_stage_history h where h.bid_id = ${copy.id} and h.changed_by not in ('procore_sync', 'system')) as moved,
       exists (select 1 from bid_emails e where e.bid_id = ${copy.id}) as emails,
       exists (select 1 from bid_help_requests q where q.bid_id = ${copy.id}) as help`;
-  return r.imported && !r.moved && !r.emails && !r.help;
+  return r.imported && !r.moved && !r.emails && !r.help && !r.notes;
 }
 async function mergeImportedCopy(sql, original, copy, by) {
   await sql`insert into merged_bids (bid_id, merged_into, bid, stage_history, followup_events, merged_by)
@@ -5039,7 +5215,7 @@ async function rfqCleanup(sql, { dry, by }) {
   const rfq = await sql`
     select b.*, (select r.procore_bid_id from scout_runs r where r.bid_id = b.id and r.procore_bid_id is not null order by r.received_at desc limit 1) as log_id
     from bids b where b.stage = 'rfq' and b.procore_bid_board_id is null order by b.created_at`;
-  const all = await sql`select id, rfq_ref, project_name, stage, procore_bid_board_id, client_award_status, priority_bid from bids`;
+  const all = await sql`select id, rfq_ref, project_name, stage, procore_bid_board_id, client_award_status, priority_bid, flag from bids`;
   const byBoard = new Map(all.filter((b) => b.procore_bid_board_id).map((b) => [String(b.procore_bid_board_id), b]));
   const nameKey = (b) => nsNorm(b.project_name || "");
   const out = { dry, attached: [], merged: [], review: [], not_on_board_by_choice: 0, unresolved: [] };
@@ -5454,6 +5630,8 @@ async function handleRequest(request, env) {
         if (isUuid(parts[1]) && parts[2] === "followup-date" && request.method === "POST") return withRefresh(await handleFollowupDateSet(parts[1], request, sql, auth.user));
         if (isUuid(parts[1]) && parts[2] === "refresh-contacts" && request.method === "POST") return withRefresh(await handleRefreshContacts(parts[1], request, env, sql, auth.user));
         if (isUuid(parts[1]) && parts[2] === "chase" && request.method === "POST") return withRefresh(await handleChase(parts[1], request, env, sql, auth.user));
+        if (isUuid(parts[1]) && parts[2] === "flag" && request.method === "POST") return withRefresh(await handleBidFlag(parts[1], request, sql, env, auth.user));
+        if (isUuid(parts[1]) && parts[2] === "notes" && request.method === "POST") return withRefresh(await handleNoteCreate(parts[1], request, sql, env, auth.user));
         if (isUuid(parts[1]) && parts[2] === "priority" && request.method === "POST") return withRefresh(await handlePriorityToggle(parts[1], request, sql, auth.user));
       }
 

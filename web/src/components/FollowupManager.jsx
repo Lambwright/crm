@@ -259,7 +259,7 @@ export default function FollowupManager() {
       </table>
 
       <div className="card-title">Unassigned follow-ups</div>
-      <p className="field-help" style={{ marginBottom: 8 }}>A bid leaves this list once it's assigned. To see or reassign everyone's bids, go to the Follow-ups tab and untick "My bids only".</p>
+      <p className="field-help" style={{ marginBottom: 8 }}>A bid leaves this list once it's assigned. To see or reassign everyone's bids, go to the Follow-ups tab and choose "Everyone's bids".</p>
       <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", marginBottom: 8 }}>
         <input placeholder="Search project or client…" value={search} onChange={(e) => setSearch(e.target.value)} style={{ maxWidth: 260 }} />
         <select value={assignTo} onChange={(e) => setAssignTo(e.target.value)}>

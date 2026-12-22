@@ -154,6 +154,8 @@ export const api = {
   procoreCandidates: (companyId) => request(`/companies/${companyId}/procore-candidates`),
   procoreLink: (companyId, vendorId) => request(`/companies/${companyId}/procore-link`, { method: "POST", body: { vendor_id: vendorId } }),
   refreshContacts: (bidId, force) => request(`/bids/${bidId}/refresh-contacts`, { method: "POST", body: { force: Boolean(force) } }),
+  setBidFlag: (bidId, flag, date) => request(`/bids/${bidId}/flag`, { method: "POST", body: { flag, date } }),
+  addBidNote: (bidId, body) => request(`/bids/${bidId}/notes`, { method: "POST", body: { body } }),
   setFollowupDate: (bidId, date, reason) => request(`/bids/${bidId}/followup-date`, { method: "POST", body: { date, reason } }),
 
   // What the signed-in user can do in CRM (role matrix) + who they can assign follow-ups to
