@@ -2,23 +2,31 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { api } from "../api.js";
 import { STAGE_LABELS } from "../stages.js";
 import { FLAGS, HOT, flagLabel, flagOf } from "../flags.js";
-import { BIG_VALUE, EMPTY_FILTERS, applyFilters, contactOf, dayStr, daysBetween, exportFollowups, localDay, locationOf, ownerOf, valueOf } from "../followupList.js";
+import { BIG_VALUE, CONTACT_OPTIONS, DEFAULT_FILTERS, DEFAULT_SORT, DUE_OPTIONS, SORTS, applyFilters, contactOf, dayStr, daysBetween, describeFilters, exportFollowups, localDay, locationOf, ownerOf, sortBids, valueOf } from "../followupList.js";
 import { saveBlob } from "../xlsx.js";
 import { buildFollowUpDraft } from "../followupTemplates.js";
 import BidDetail from "./BidDetail.jsx";
 import { BidNotes, FlagPicker } from "./BidFlagNotes.jsx";
+import { ExportMenu, Field, FilterToggle, MultiSelect } from "./Filters.jsx";
+import PrintFollowups from "./PrintFollowups.jsx";
 import Loading from "./Loading.jsx";
 
-const money = (v, cents) => v.toLocaleString("en-CA", { style: "currency", currency: "CAD", currencyDisplay: "narrowSymbol", minimumFractionDigits: cents ? 2 : 0, maximumFractionDigits: cents ? 2 : 0 });
+const money = (v) => v.toLocaleString("en-CA", { style: "currency", currency: "CAD", currencyDisplay: "narrowSymbol", maximumFractionDigits: 0 });
+const FLAG_OPTIONS = [["none", "No flag"], ...[HOT, ...FLAGS].map((f) => [f.key, f.label])];
+const flagName = (k) => FLAG_OPTIONS.find(([v]) => v === k)?.[1] || k;
 const shortDay = (d) => (d ? new Date(d + "T12:00:00").toLocaleDateString("en-CA", { month: "short", day: "numeric", year: "numeric" }) : null);
 const CONTACT = { email: "Email", call: "Call", meeting: "Meeting", text: "Text", other: "Contact" };
 const SUGGEST_AFTER = 3; // unanswered contacts before "Not hearing back" is suggested
 
-// The filters are remembered in this browser, so the list opens the way it was left.
-const SAVED = "crm_followup_filters";
-function savedFilters(user) {
-  try { const x = JSON.parse(localStorage.getItem(SAVED + ":" + user.username)); if (x && typeof x === "object") return { ...EMPTY_FILTERS, ...x }; } catch { /* start fresh */ }
-  return { ...EMPTY_FILTERS, owner: "me" };
+// The filters and sort are remembered in this browser, so the list opens the way it was left.
+const savedKey = (user) => "crm_followup_list:" + user.username;
+function savedSetup(user) {
+  try {
+    const x = JSON.parse(localStorage.getItem(savedKey(user)));
+    // Only what still has the right shape is taken.
+    const filters = Object.fromEntries(Object.entries(DEFAULT_FILTERS).map(([k, d]) => [k, Array.isArray(d) ? (Array.isArray(x?.filters?.[k]) ? x.filters[k] : d) : typeof x?.filters?.[k] === "string" ? x.filters[k] : d]));
+    return { filters, sort: SORTS[x?.sort?.key] ? x.sort : DEFAULT_SORT };
+  } catch { return { filters: DEFAULT_FILTERS, sort: DEFAULT_SORT }; }
 }
 
 export default function Followups({ user, access, assignableUsers = [], onNotificationsChanged }) {
@@ -27,7 +35,9 @@ export default function Followups({ user, access, assignableUsers = [], onNotifi
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const seesAll = access?.can?.all_followups !== false;
-  const [filters, setFilters] = useState(() => savedFilters(user));
+  const [{ filters, sort }, setSetup] = useState(() => savedSetup(user));
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [printing, setPrinting] = useState(null); // null | "landscape" | "portrait"
   const [openId, setOpenId] = useState(null);
   const [selected, setSelected] = useState(null); // { id, prefillEmail, tab }
 
@@ -38,18 +48,22 @@ export default function Followups({ user, access, assignableUsers = [], onNotifi
   }, []);
   useEffect(() => { load(); }, [load]);
 
-  const set = (key) => (e) => setFilters((cur) => {
-    const next = { ...cur, [key]: e.target.value };
-    try { localStorage.setItem(SAVED + ":" + user.username, JSON.stringify(next)); } catch { /* not remembered */ }
+  const change = (patch) => setSetup((cur) => {
+    const next = { ...cur, ...patch };
+    try { localStorage.setItem(savedKey(user), JSON.stringify(next)); } catch { /* not remembered */ }
     return next;
   });
-  const reset = () => { try { localStorage.removeItem(SAVED + ":" + user.username); } catch { /* nothing saved */ } setFilters({ ...EMPTY_FILTERS }); };
+  const set = (key, value) => change({ filters: { ...filters, [key]: value } });
+  const reset = () => change({ filters: DEFAULT_FILTERS });
+  const toggleSort = (key) => change({ sort: sort.key === key ? { key, dir: sort.dir === "asc" ? "desc" : "asc" } : { key, dir: SORTS[key].first } });
 
   const today = localDay(Date.now());
   const nameOf = useCallback((u) => assignableUsers.find((p) => p.username === u)?.displayName || u, [assignableUsers]);
-  // Someone who only gets their own bids has no owner to filter by.
-  const active = useMemo(() => (seesAll ? filters : { ...filters, owner: "" }), [filters, seesAll]);
-  const shown = useMemo(() => applyFilters(bids || [], active, { me: user.username, today }), [bids, active, user.username, today]);
+  // Someone who only gets their own bids has no owner to filter by. By default the list opens on your own bids, if you have any.
+  const ownsAny = useMemo(() => (bids || []).some((b) => ownerOf(b) === user.username), [bids, user.username]);
+  const owner = !seesAll ? "" : filters.owner ?? (ownsAny ? "me" : "");
+  const active = useMemo(() => ({ ...filters, owner }), [filters, owner]);
+  const shown = useMemo(() => sortBids(applyFilters(bids || [], active, { me: user.username, today }), sort, nameOf), [bids, active, sort, nameOf, user.username, today]);
   const options = useMemo(() => {
     const uniq = (fn) => [...new Set((bids || []).map(fn).filter(Boolean))];
     return {
@@ -62,7 +76,20 @@ export default function Followups({ user, access, assignableUsers = [], onNotifi
 
   const total = shown.reduce((a, b) => a + (valueOf(b) || 0), 0);
   const noValue = shown.filter((b) => valueOf(b) === null).length;
-  const filtered = Object.keys(EMPTY_FILTERS).some((k) => k !== "sort" && active[k] !== "");
+  const applied = describeFilters(active, { nameOf, flagName, money });
+  const sortLabel = `${SORTS[sort.key].label}, ${sort.key === "value" ? (sort.dir === "asc" ? "low to high" : "high to low") : ["name", "client", "owner"].includes(sort.key) ? (sort.dir === "asc" ? "A to Z" : "Z to A") : sort.dir === "asc" ? "oldest first" : "newest first"}`;
+  const totalText = `${money(total)} total${noValue ? `, ${noValue} with no value` : ""}`;
+
+  function exportExcel() {
+    const about = [
+      ["Exported", new Date().toLocaleString("en-CA", { dateStyle: "medium", timeStyle: "short" })],
+      ["Exported by", user.displayName || user.username],
+      ["Bids", `${shown.length} (${totalText})`],
+      ...(applied.length ? applied : [["Filters", "None"]]),
+      ["Sorted by", sortLabel],
+    ];
+    saveBlob(exportFollowups(shown, { nameOf, about }), `CRM - Bid follow-up - ${today}.xlsx`);
+  }
 
   function emailClient(bid) {
     const draft = buildFollowUpDraft(bid, { contactFirstName: bid.contact_first_name, contactEmail: bid.contact_email }, Math.floor(Math.random() * 1000));
@@ -89,74 +116,74 @@ export default function Followups({ user, access, assignableUsers = [], onNotifi
           ))}
         </div>
       )}
-      <div className="fu-filters">
-        <input aria-label="Search" placeholder="Project, client or note" value={filters.q} onChange={set("q")} />
-        {seesAll && (
-          <select aria-label="Owner" value={filters.owner} onChange={set("owner")}>
-            <option value="">Everyone's bids</option>
-            <option value="me">My bids</option>
-            <option value="none">Unassigned</option>
-            {options.owners.map((o) => <option key={o} value={o}>{nameOf(o)}</option>)}
-          </select>
-        )}
-        <select aria-label="Customer" value={filters.company} onChange={set("company")}>
-          <option value="">All customers</option>
-          {options.companies.map((c) => <option key={c} value={c}>{c}</option>)}
-        </select>
-        <select aria-label="Location" value={filters.location} onChange={set("location")}>
-          <option value="">All locations</option>
-          {options.locations.map((l) => <option key={l} value={l}>{l}</option>)}
-        </select>
-        <select aria-label="Status" value={filters.stage} onChange={set("stage")}>
-          <option value="">All statuses</option>
-          {options.stages.map((s) => <option key={s} value={s}>{STAGE_LABELS[s]}</option>)}
-        </select>
-        <select aria-label="Flag" value={filters.flag} onChange={set("flag")}>
-          <option value="">Any flag or none</option>
-          <option value="none">No flag</option>
-          {[HOT, ...FLAGS].map((f) => <option key={f.key} value={f.key}>{f.label}</option>)}
-        </select>
-        <input aria-label="Lowest value" type="number" min="0" step="1000" placeholder="Value from $" value={filters.min} onChange={set("min")} />
-        <input aria-label="Highest value" type="number" min="0" step="1000" placeholder="Value up to $" value={filters.max} onChange={set("max")} />
-        <select aria-label="Follow-up due" value={filters.due} onChange={set("due")}>
-          <option value="">Any follow-up date</option>
-          <option value="now">Due or overdue</option>
-          <option value="overdue">Overdue</option>
-          <option value="week">Due within 7 days</option>
-          <option value="none">No date set</option>
-        </select>
-        <select aria-label="Last contact" value={filters.contact} onChange={set("contact")}>
-          <option value="">Any last contact</option>
-          <option value="never">Never contacted</option>
-          <option value="14">Not in 14 days</option>
-          <option value="30">Not in 30 days</option>
-          <option value="60">Not in 60 days</option>
-        </select>
-        <select aria-label="Sort" value={filters.sort} onChange={set("sort")}>
-          <option value="due">Sort by follow-up date</option>
-          <option value="value">Sort by value</option>
-          <option value="client">Sort by customer</option>
-          <option value="contact">Sort by oldest contact</option>
-        </select>
+      <div className="top-bar">
+        <FilterToggle open={filtersOpen} onToggle={() => setFiltersOpen((v) => !v)} applied={applied} onClear={reset} />
+        <div className="top-actions">
+          <ExportMenu disabled={loading || !shown.length || Boolean(printing)} onExcel={exportExcel} onPdf={setPrinting} />
+          <button className="btn btn-ghost btn-sm" onClick={load} disabled={loading}>{loading ? "Loading…" : "Reload"}</button>
+        </div>
       </div>
+      {filtersOpen && (
+        <div className="card filter-panel" id="filter-panel">
+          <input className="filter-search" placeholder="Search project, customer or note" aria-label="Search project, customer or note" value={filters.q} onChange={(e) => set("q", e.target.value)} />
+          <div className="filter-grid">
+            {seesAll && (
+              <Field label="Owner" tip="Who follows up on the bid. The page opens on your own bids, if you have any.">
+                <select aria-label="Owner" value={owner} onChange={(e) => set("owner", e.target.value)}>
+                  <option value="">Everyone's bids</option>
+                  <option value="me">My bids</option>
+                  <option value="none">Unassigned</option>
+                  {options.owners.map((o) => <option key={o} value={o}>{nameOf(o)}</option>)}
+                </select>
+              </Field>
+            )}
+            <Field label="Customer" tip="The company the bid is for. Pick as many as you like.">
+              <MultiSelect label="Customer" many="customers" allLabel="All customers" options={options.companies.map((c) => [c, c])} selected={filters.company} onChange={(v) => set("company", v)} />
+            </Field>
+            <Field label="Location" tip="The province at the start of the project's name, or the customer's own province if the name has none.">
+              <MultiSelect label="Location" many="locations" allLabel="All locations" options={options.locations.map((l) => [l, l])} selected={filters.location} onChange={(v) => set("location", v)} />
+            </Field>
+            <Field label="Status" tip="The bid's status on the Procore Bid Board.">
+              <MultiSelect label="Status" many="statuses" allLabel="All statuses" options={options.stages.map((s) => [s, STAGE_LABELS[s]])} selected={filters.stage} onChange={(v) => set("stage", v)} />
+            </Field>
+            <Field label="Flag" tip="The flag that colours the card. Hot client shows by itself when a bid has no flag of its own.">
+              <MultiSelect label="Flag" many="flags" allLabel="All" options={FLAG_OPTIONS} selected={filters.flag} onChange={(v) => set("flag", v)} />
+            </Field>
+            <Field label="Value" tip="Bids with no value are left out when either box is filled.">
+              <span className="filter-range">
+                <input aria-label="Lowest value" type="number" min="0" step="1000" placeholder="From $" value={filters.min} onChange={(e) => set("min", e.target.value)} />
+                <input aria-label="Highest value" type="number" min="0" step="1000" placeholder="To $" value={filters.max} onChange={(e) => set("max", e.target.value)} />
+              </span>
+            </Field>
+            <Field label="Next follow-up" tip="When the next follow-up is due.">
+              <select aria-label="Next follow-up" value={filters.due} onChange={(e) => set("due", e.target.value)}>
+                <option value="">All</option>
+                {DUE_OPTIONS.map(([v, t]) => <option key={v} value={v}>{t}</option>)}
+              </select>
+            </Field>
+            <Field label="Last contact" tip="The last email, call or meeting logged. The day ranges include bids nobody has contacted.">
+              <select aria-label="Last contact" value={filters.contact} onChange={(e) => set("contact", e.target.value)}>
+                <option value="">All</option>
+                {CONTACT_OPTIONS.map(([v, t]) => <option key={v} value={v}>{t}</option>)}
+              </select>
+            </Field>
+          </div>
+        </div>
+      )}
 
-      <div className="fu-bar">
-        <span>
-          <strong>{shown.length} bid{shown.length === 1 ? "" : "s"}</strong> <span className="row-secondary">{money(total)} total{noValue ? `, ${noValue} with no value` : ""}</span>
-          {!seesAll && <span className="row-secondary"> · assigned to you</span>}
-        </span>
-        <span style={{ display: "flex", gap: 8 }}>
-          {filtered && <button className="btn btn-ghost btn-sm" onClick={reset}>Clear filters</button>}
-          <button className="btn btn-ghost btn-sm" disabled={!shown.length} onClick={() => saveBlob(exportFollowups(shown, { nameOf }), `Bid follow-up ${today}.xlsx`)}>Export to Excel</button>
-          <button className="btn btn-ghost btn-sm" onClick={load} disabled={loading}>{loading ? "↻ …" : "↻ Reload list"}</button>
-        </span>
+      <div className="fu-count">
+        <strong>{shown.length} bid{shown.length === 1 ? "" : "s"}</strong> <span className="row-secondary">{totalText}{seesAll ? "" : " · assigned to you"}</span>
       </div>
 
       {error && <div className="card" style={{ color: "var(--red)" }}>{error}</div>}
       {!bids && !error && <Loading />}
-      {bids && !shown.length && !error && <div className="empty-state">{filtered ? "No bids match these filters." : "No open bids to follow up."}</div>}
+      {bids && !shown.length && !error && <div className="empty-state">{applied.length ? "No bids match these filters." : "No open bids to follow up."}</div>}
       {shown.length > 0 && (
-        <div className="fu-grid fu-head"><span>Project</span><span style={{ textAlign: "right" }}>Value</span><span>Last email</span><span>Last call</span><span>Next follow-up</span><span>Owner</span><span /></div>
+        <div className="fu-grid fu-head">
+          <span className="fu-main"><SortBy k="name" sort={sort} onSort={toggleSort} /> <SortBy k="client" sort={sort} onSort={toggleSort} /></span>
+          {["value", "email", "call", "due", "owner"].map((k) => <span key={k} className={k === "value" ? "fu-num" : ""}><SortBy k={k} sort={sort} onSort={toggleSort} /></span>)}
+          <span />
+        </div>
       )}
       <div className="row-list">
         {shown.map((bid) => (
@@ -164,6 +191,9 @@ export default function Followups({ user, access, assignableUsers = [], onNotifi
             onChanged={handleChanged} onEmail={() => emailClient(bid)} onCall={() => setSelected({ id: bid.id, tab: "call" })} onOpenBid={() => setSelected({ id: bid.id })} />
         ))}
       </div>
+      {printing && (
+        <PrintFollowups orientation={printing} title={`CRM - Bid follow-up - ${today}`} bids={shown} applied={applied} sortLabel={sortLabel} total={totalText} nameOf={nameOf} money={money} onDone={() => setPrinting(null)} />
+      )}
       {selected && (
         <BidDetail
           id={selected.id}
@@ -177,6 +207,15 @@ export default function Followups({ user, access, assignableUsers = [], onNotifi
         />
       )}
     </>
+  );
+}
+
+function SortBy({ k, sort, onSort }) {
+  const on = sort.key === k;
+  return (
+    <button type="button" className={"th-sort" + (on ? " is-on" : "")} aria-label={`Sort by ${SORTS[k].label.toLowerCase()}${on ? (sort.dir === "asc" ? ", now ascending" : ", now descending") : ""}`} onClick={() => onSort(k)}>
+      {SORTS[k].label}{on ? (sort.dir === "asc" ? " ▲" : " ▼") : ""}
+    </button>
   );
 }
 

@@ -1,4 +1,5 @@
-// A small Excel (.xlsx) writer for exports, so the site doesn't need a spreadsheet library. One sheet, plain cells.
+// A small Excel (.xlsx) writer for exports, so the site doesn't need a spreadsheet library. Plain cells.
+// buildXlsx([{ name, columns, rows, headerRow, filterRows }]): headerRow is frozen and gets Excel's filter buttons.
 //   columns: [{ width }]
 //   rows: arrays of cells. A cell is null or { v, t, fill, color, bold, wrap }, where t is "text" (default), "money",
 //   "int", "date" ("YYYY-MM-DD") or "formula" (v is the formula, `cached` the number to show until Excel recalculates).
@@ -36,7 +37,7 @@ function zip(files) {
   return new Blob([...parts, ...central, new Uint8Array(end.buffer)], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
 }
 
-export function buildXlsx({ sheet, columns, rows, headerRow, filterRows }) {
+export function buildXlsx(sheets) {
   const fonts = [], fills = [], xfs = [];
   const idx = (list, x) => { let i = list.indexOf(x); if (i === -1) i = list.push(x) - 1; return i; };
   const font = (c) => `<font>${c.bold ? "<b/>" : ""}<sz val="10"/><color rgb="FF${c.color || "000000"}"/><name val="Arial"/></font>`;
@@ -56,17 +57,21 @@ export function buildXlsx({ sheet, columns, rows, headerRow, filterRows }) {
     if (c.t === "date") return `<c r="${ref}" s="${s}"><v>${serial(c.v)}</v></c>`;
     return `<c r="${ref}" s="${s}" t="inlineStr"><is><t xml:space="preserve">${esc(String(c.v).slice(0, 32000))}</t></is></c>`;
   };
-  const body = rows.map((r, i) => `<row r="${i + 1}">${r.map((c, j) => cell(c, colName(j) + (i + 1))).join("")}</row>`).join("");
+  const bodyOf = (rows) => rows.map((r, i) => `<row r="${i + 1}">${r.map((c, j) => cell(c, colName(j) + (i + 1))).join("")}</row>`).join("");
   const X = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n', M = "http://schemas.openxmlformats.org/spreadsheetml/2006/main", R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships", P = "http://schemas.openxmlformats.org/package/2006/relationships", T = "application/vnd.openxmlformats-officedocument.spreadsheetml.";
-  const pane = headerRow ? `<sheetViews><sheetView workbookViewId="0"><pane ySplit="${headerRow}" topLeftCell="A${headerRow + 1}" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>` : "";
-  const range = `A${headerRow}:${colName(columns.length - 1)}${Math.max(filterRows || rows.length, headerRow)}`;
-  const name = esc(sheet);
+  const rangeOf = ({ columns, rows, headerRow, filterRows }) => `A${headerRow}:${colName(columns.length - 1)}${Math.max(filterRows || rows.length, headerRow)}`;
+  const parts = sheets.map((sh, i) => {
+    const pane = sh.headerRow ? `<sheetViews><sheetView${i ? "" : ' tabSelected="1"'} workbookViewId="0"><pane ySplit="${sh.headerRow}" topLeftCell="A${sh.headerRow + 1}" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>` : "";
+    const cols = sh.columns.map((c, k) => `<col min="${k + 1}" max="${k + 1}" width="${c.width}" customWidth="1"/>`).join("");
+    return [`xl/worksheets/sheet${i + 1}.xml`, `${X}<worksheet xmlns="${M}">${pane}<cols>${cols}</cols><sheetData>${bodyOf(sh.rows)}</sheetData>${sh.headerRow ? `<autoFilter ref="${rangeOf(sh)}"/>` : ""}<pageMargins left="0.4" right="0.4" top="0.5" bottom="0.5" header="0.3" footer="0.3"/><pageSetup orientation="landscape"/></worksheet>`];
+  });
+  const names = sheets.map((sh, i) => (sh.headerRow ? `<definedName name="_xlnm._FilterDatabase" localSheetId="${i}" hidden="1">'${esc(sh.name)}'!${rangeOf(sh).replace(/([A-Z]+)(\d+)/g, "$$$1$$$2")}</definedName>` : "")).join("");
   return zip([
-    ["[Content_Types].xml", `${X}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="${T}sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="${T}worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="${T}styles+xml"/></Types>`],
+    ["[Content_Types].xml", `${X}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="${T}sheet.main+xml"/>${sheets.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="${T}worksheet+xml"/>`).join("")}<Override PartName="/xl/styles.xml" ContentType="${T}styles+xml"/></Types>`],
     ["_rels/.rels", `${X}<Relationships xmlns="${P}"><Relationship Id="rId1" Type="${R}/officeDocument" Target="xl/workbook.xml"/></Relationships>`],
-    ["xl/workbook.xml", `${X}<workbook xmlns="${M}" xmlns:r="${R}"><sheets><sheet name="${name}" sheetId="1" r:id="rId1"/></sheets>${headerRow ? `<definedNames><definedName name="_xlnm._FilterDatabase" localSheetId="0" hidden="1">'${name}'!${range.replace(/([A-Z]+)(\d+)/g, "$$$1$$$2")}</definedName></definedNames>` : ""}<calcPr calcId="0" fullCalcOnLoad="1"/></workbook>`],
-    ["xl/_rels/workbook.xml.rels", `${X}<Relationships xmlns="${P}"><Relationship Id="rId1" Type="${R}/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="${R}/styles" Target="styles.xml"/></Relationships>`],
-    ["xl/worksheets/sheet1.xml", `${X}<worksheet xmlns="${M}">${pane}<cols>${columns.map((c, i) => `<col min="${i + 1}" max="${i + 1}" width="${c.width}" customWidth="1"/>`).join("")}</cols><sheetData>${body}</sheetData>${headerRow ? `<autoFilter ref="${range}"/>` : ""}<pageMargins left="0.4" right="0.4" top="0.5" bottom="0.5" header="0.3" footer="0.3"/><pageSetup orientation="landscape"/></worksheet>`],
+    ["xl/workbook.xml", `${X}<workbook xmlns="${M}" xmlns:r="${R}"><sheets>${sheets.map((sh, i) => `<sheet name="${esc(sh.name)}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join("")}</sheets>${names ? `<definedNames>${names}</definedNames>` : ""}<calcPr calcId="0" fullCalcOnLoad="1"/></workbook>`],
+    ["xl/_rels/workbook.xml.rels", `${X}<Relationships xmlns="${P}">${sheets.map((_, i) => `<Relationship Id="rId${i + 1}" Type="${R}/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`).join("")}<Relationship Id="rId${sheets.length + 1}" Type="${R}/styles" Target="styles.xml"/></Relationships>`],
+    ...parts,
     ["xl/styles.xml", `${X}<styleSheet xmlns="${M}"><numFmts count="2"><numFmt numFmtId="164" formatCode="&quot;$&quot;#,##0.00"/><numFmt numFmtId="165" formatCode="yyyy\\-mm\\-dd"/></numFmts><fonts count="${fonts.length}">${fonts.join("")}</fonts><fills count="${fills.length}">${fills.join("")}</fills><borders count="2"><border/><border>${["left", "right", "top", "bottom"].map((b) => `<${b} style="thin"><color rgb="FFD0D0D0"/></${b}>`).join("")}</border></borders><cellStyleXfs count="1"><xf/></cellStyleXfs><cellXfs count="${xfs.length}">${xfs.join("")}</cellXfs></styleSheet>`],
   ]);
 }
