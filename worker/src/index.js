@@ -3481,8 +3481,9 @@ async function handleSubmittedFill(env, sql) {
 // Makes the moves, in Procore first (writeStageToProcore), then in CRM. Each bid is re-read from Procore just before its
 // move, so one that someone moved or archived since the last scan is left alone. Stops at the hourly call allowance, on a
 // rate limit, or after 5 refusals in a row.
-async function runAgeing(env, sql, { limit = AGEING_MOVES_PER_RUN, by = "daily run" } = {}) {
-  const { items } = await ageingPlan(sql);
+async function runAgeing(env, sql, { limit = AGEING_MOVES_PER_RUN, by = "daily run", ids = null } = {}) {
+  let { items } = await ageingPlan(sql);
+  if (ids) items = items.filter((i) => ids.includes(i.id));
   const settings = await getCrmSettings(sql);
   const out = { at: new Date().toISOString(), by, due: items.length, moved: [], skipped: [], failed: [], stopped: null };
   let refusals = 0;
@@ -3540,12 +3541,12 @@ async function handleAgeingSettings(request, sql, user) {
   await kvSet(sql, AGEING_KEY, st);
   return json({ enabled: st.enabled });
 }
-// A small supervised batch by an admin, whether or not the daily run is on.
+// A small supervised batch by an admin, whether or not the daily run is on: named bids only, and only if they are due.
 async function handleAgeingRun(request, env, sql, user) {
   const body = await parseBody(request);
-  const limit = Number(body.limit);
-  if (!Number.isInteger(limit) || limit < 1 || limit > 10) return json({ error: "limit must be 1 to 10" }, 400);
-  const run = await runAgeing(env, sql, { limit, by: user.username });
+  const ids = Array.isArray(body.ids) ? body.ids.filter(isUuid) : [];
+  if (!ids.length || ids.length > 10) return json({ error: "ids must name 1 to 10 bids" }, 400);
+  const run = await runAgeing(env, sql, { limit: 10, ids, by: user.username });
   await kvSet(sql, AGEING_KEY, { ...(await ageingState(sql)), last_run: run });
   return json(run);
 }
