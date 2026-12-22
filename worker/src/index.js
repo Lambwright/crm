@@ -57,6 +57,7 @@ import { neon } from "@neondatabase/serverless";
 import { readBoardPages, readOneBid, toRow, isActiveRecord } from "./bidboard-sync.js";
 import { procoreConfigured } from "./procore.js";
 import { procoreBidShape, procoreWriteStatus } from "./procore.js";
+import { AGEING_RULES, ageBid, submittedDateOnMove } from "./ageing.js";
 import { procoreCheck, procoreWebhookRemove, procoreWebhookSetup, procoreWebhookStatus } from "./procore.js";
 
 // ---------------------------------------------------------------------------
@@ -3401,49 +3402,125 @@ async function handleBidProcoreRefresh(bidId, sql, env, user) {
 }
 
 // ---------------------------------------------------------------------------
-// "Would move" preview (Ben, 2026-12-15): bids that look old enough for the next bucket. Preview ONLY: nothing is
-// moved and no Procore calls are made (it works from what the scans already saved). Proposed rule, to be confirmed:
-// The clock starts at submission: day 30 Submitted (30 days) to Active (30-60), day 60 to Active (60-90+), day 120 to
-// On Hold (120 days+), where a bid stays until someone moves it by hand (Ben, 2026-12-15). A bid's age is days since its submitted date when CRM has one, otherwise since
-// its bid due date (the quote normally goes out by then), otherwise how long Procore says it has been in its
-// current bucket. The last is the weakest: most open bids entered their bucket only ~27 days ago, when estimating
-// re-sorted the board on 2026-11-18.
+// Ageing (Ben, 2026-12-15/22): moves submitted bids to the next Bid Board bucket as they age. Off until an admin turns it
+// on (Pipeline page); the list of what is due shows either way. A bid's age counts from its submitted date; without one,
+// from the day it entered Submitted, else its bid due date, else its created date.
 // ---------------------------------------------------------------------------
-const AGING_RULES = {
-  estimating: { to: "bid_submitted", since_submitted: 30, in_bucket: 30 },
-  bid_submitted: { to: "accepted", since_submitted: 60, in_bucket: 30 },
-  accepted: { to: "in_progress", since_submitted: 120, in_bucket: 60 },
-};
-async function handleAgingPreview(sql, user) {
-  if (!canMoveStages(user)) return forbidden("Only estimators and admins can see this.");
+// The rules themselves are in ageing.js.
+const AGEING_KEY = "bid_ageing"; // crm_kv: { enabled, set_by, set_at, last_day, last_run }
+const AGEING_MOVES_PER_RUN = 100;
+const etDay = (d) => new Intl.DateTimeFormat("en-CA", { timeZone: DEFAULT_TIMEZONE, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(d));
+
+async function ageingState(sql) {
+  return (await kvGet(sql, AGEING_KEY)) || { enabled: false, last_day: null, last_run: null };
+}
+
+// Every bid old enough for the next bucket, oldest first. The preview and the daily run use this same list.
+async function ageingPlan(sql) {
   const rows = await sql`
-    select b.id, b.project_name, b.stage, b.submitted_date, b.bid_due_date, b.procore_status_changed_at, c.name as company_name
+    select b.id, b.project_name, b.stage, b.procore_bid_board_id, b.client_award_status, c.name as company_name,
+      to_char(b.submitted_date, 'YYYY-MM-DD') as submitted, to_char(b.bid_due_date, 'YYYY-MM-DD') as due,
+      to_char(b.procore_status_changed_at at time zone 'America/Toronto', 'YYYY-MM-DD') as entered,
+      to_char(b.created_at at time zone 'America/Toronto', 'YYYY-MM-DD') as created,
+      h.from_stage as last_from, to_char(h.changed_at at time zone 'America/Toronto', 'YYYY-MM-DD') as last_moved
     from bids b left join companies c on c.id = b.company_id
+    left join lateral (select from_stage, changed_at from bid_stage_history where bid_id = b.id and to_stage = b.stage and from_stage is distinct from to_stage order by changed_at desc limit 1) h on true
     where b.stage in ('estimating', 'bid_submitted', 'accepted') and b.source_archived = false and b.procore_bid_board_id is not null`;
-  const day = 86400000;
-  const now = Date.now();
+  const today = todayIso();
   const items = [];
   let unknownAge = 0;
   for (const b of rows) {
-    const rule = AGING_RULES[b.stage];
-    let basis = null, days = null, due = false;
-    const dueDay = b.bid_due_date && new Date(b.bid_due_date).getTime() < now ? new Date(b.bid_due_date).getTime() : null;
-    if (b.submitted_date) { basis = "since submitted"; days = Math.floor((now - new Date(b.submitted_date).getTime()) / day); due = days >= rule.since_submitted; }
-    else if (dueDay) { basis = "since the bid due date"; days = Math.floor((now - dueDay) / day); due = days >= rule.since_submitted; }
-    else if (b.procore_status_changed_at) { basis = "in this bucket"; days = Math.floor((now - new Date(b.procore_status_changed_at).getTime()) / day); due = days >= rule.in_bucket; }
-    else { unknownAge++; continue; }
-    if (!due) continue;
-    // A bid whose real age is known goes straight to the bucket that age belongs in (not one step a night).
-    let to = rule.to;
-    if (basis !== "in this bucket") {
-      const order = ["estimating", "bid_submitted", "accepted", "in_progress"];
-      const target = days >= 120 ? "in_progress" : days >= 60 ? "accepted" : "bid_submitted";
-      if (order.indexOf(target) > order.indexOf(b.stage)) to = target;
-    }
-    items.push({ id: b.id, project_name: b.project_name, company_name: b.company_name, from: b.stage, to, basis, days });
+    const r = ageBid(b, today);
+    if (!r.basis) { unknownAge++; continue; }
+    if (r.due) items.push({ id: b.id, board_id: b.procore_bid_board_id, project_name: b.project_name, company_name: b.company_name, from: b.stage, to: r.to, basis: r.basis, days: r.days, submitted: r.submitted, client_awarded: b.client_award_status === "awarded" });
   }
   items.sort((x, y) => y.days - x.days);
-  return json({ items, checked: rows.length, unknown_age: unknownAge, rule: AGING_RULES, preview_only: true });
+  return { items, checked: rows.length, unknown_age: unknownAge };
+}
+
+async function handleAgingPreview(sql, user) {
+  if (!canMoveStages(user)) return forbidden("Only estimators and admins can see this.");
+  const st = await ageingState(sql);
+  return json({ ...(await ageingPlan(sql)), rule: AGEING_RULES, enabled: Boolean(st.enabled), last_run: st.last_run || null });
+}
+
+// Makes the moves, in Procore first (writeStageToProcore), then in CRM. Each bid is re-read from Procore just before its
+// move, so one that someone moved or archived since the last scan is left alone. Stops at the hourly call allowance, on a
+// rate limit, or after 5 refusals in a row.
+async function runAgeing(env, sql, { limit = AGEING_MOVES_PER_RUN, by = "daily run" } = {}) {
+  const { items } = await ageingPlan(sql);
+  const settings = await getCrmSettings(sql);
+  const out = { at: new Date().toISOString(), by, due: items.length, moved: [], skipped: [], failed: [], stopped: null };
+  let refusals = 0;
+  for (const it of items.slice(0, limit)) {
+    const st = await bbState(sql);
+    const hourKey = new Date().toISOString().slice(0, 13);
+    const used = st.hour?.key === hourKey ? st.hour.calls : 0;
+    if (st.backoff_until && new Date(st.backoff_until) > new Date()) { out.stopped = "rate_limited"; break; }
+    if (used + 2 > BB_HOURLY_CALL_CAP) { out.stopped = "hourly_budget"; break; }
+
+    const seen = await readOneBid(env, it.board_id);
+    await kvSet(sql, BB_KEY, { ...st, hour: { key: hourKey, calls: used + 1 }, backoff_until: seen.stopped === "rate_limited" ? seen.backoff_until || new Date(Date.now() + 15 * 60000).toISOString() : st.backoff_until || null });
+    if (seen.stopped === "rate_limited") { out.stopped = "rate_limited"; break; }
+    const line = { id: it.id, name: it.project_name, from: it.from, to: it.to, days: it.days };
+    if (!seen.ok) { out.failed.push({ ...line, why: `Couldn't read it in Procore (${seen.stopped})` }); if (++refusals >= 5) { out.stopped = "too_many_failures"; break; } continue; }
+    if (seen.rec.archived || String(seen.rec.status || "").toLowerCase() !== it.from) { out.skipped.push({ ...line, why: "Changed in Procore since the last scan" }); continue; }
+
+    // The short window allows 25 calls: wait for its reset when nearly out.
+    const remaining = seen.rate?.remaining == null ? null : Number(seen.rate.remaining);
+    const reset = Number(seen.rate?.reset);
+    if (remaining != null && remaining <= 2 && reset) {
+      const wait = reset * 1000 - Date.now() + 1000;
+      if (wait > 60000) { out.stopped = "rate_limited"; break; }
+      if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+    }
+    const [bid] = await sql`select * from bids where id = ${it.id}`;
+    if (!bid || bid.stage !== it.from) { out.skipped.push({ ...line, why: "Changed in CRM" }); continue; }
+    const write = await writeStageToProcore(env, sql, bid, it.to);
+    if (write.response) {
+      const why = await write.response.json().catch(() => ({}));
+      if (why.error === "procore_busy") { out.stopped = "rate_limited"; break; }
+      out.failed.push({ ...line, why: why.detail || "Procore refused the move" });
+      if (++refusals >= 5) { out.stopped = "too_many_failures"; break; }
+      continue;
+    }
+    refusals = 0;
+    const next = autoFollowUpDate(cadenceFor(settings, await bidPriority(sql, bid)), it.to, bid.next_action_date);
+    await sql`update bids set stage = ${it.to}, source_status = ${write.statusCode}, procore_status_changed_at = now(),
+        submitted_date = coalesce(submitted_date, ${it.submitted}::date), next_action_date = ${next}, updated_at = now()
+      where id = ${it.id}`;
+    await sql`insert into bid_stage_history (bid_id, from_stage, to_stage, changed_by, note)
+      values (${it.id}, ${it.from}, ${it.to}, 'system', ${`Moved automatically: ${it.days} days ${it.basis}`})`;
+    out.moved.push(line);
+  }
+  out.left = Math.max(0, items.length - out.moved.length - out.skipped.length - out.failed.length);
+  return out;
+}
+
+// Once a day, right after the first good scan of the day. Whatever a limit left over is picked up by the next hour's scan.
+async function dailyAgeing(env, sql) {
+  const st = await ageingState(sql);
+  const today = todayIso();
+  if (!st.enabled || st.last_day === today) return;
+  const run = await runAgeing(env, sql);
+  const now = await ageingState(sql); // someone may have switched it off meanwhile
+  await kvSet(sql, AGEING_KEY, { ...now, last_day: run.left > 0 && run.stopped !== "too_many_failures" ? now.last_day : today, last_run: run });
+}
+async function handleAgeingSettings(request, sql, user) {
+  const body = await parseBody(request);
+  if (typeof body.enabled !== "boolean") return json({ error: "enabled must be true or false" }, 400);
+  const st = { ...(await ageingState(sql)), enabled: body.enabled, set_by: user.username, set_at: new Date().toISOString() };
+  await kvSet(sql, AGEING_KEY, st);
+  return json({ enabled: st.enabled });
+}
+// A small supervised batch by an admin, whether or not the daily run is on.
+async function handleAgeingRun(request, env, sql, user) {
+  const body = await parseBody(request);
+  const limit = Number(body.limit);
+  if (!Number.isInteger(limit) || limit < 1 || limit > 10) return json({ error: "limit must be 1 to 10" }, 400);
+  const run = await runAgeing(env, sql, { limit, by: user.username });
+  await kvSet(sql, AGEING_KEY, { ...(await ageingState(sql)), last_run: run });
+  return json(run);
 }
 
 async function handleFollowupDateSet(bidId, request, sql, user) {
@@ -3666,12 +3743,19 @@ async function reconcileBoardRows(sql, rows, { dry = false, importNew = false } 
       if (stageChanged && out.moves.length < 40) out.moves.push({ name: bid.project_name, from: bid.stage, to: newStage });
       continue;
     }
+    // CRM never sees the submission itself when a bid is moved to Submitted in Procore, so the date is recorded here.
+    const submittedOn = stageChanged ? submittedDateOnMove({
+      from: bid.stage, to: newStage, submitted: bid.submitted_date,
+      entered: bid.procore_status_changed_at ? etDay(bid.procore_status_changed_at) : null,
+      movedOn: row.status_changed_at ? etDay(row.status_changed_at) : todayIso(),
+    }) : null;
     const syncPriority = stageChanged ? await bidPriority(sql, bid) : false;
     const [after] = await sql`
       update bids set
         stage = ${stageKnown ? newStage : bid.stage},
         source_status = ${row.status || null},
         source_archived = ${Boolean(row.archived)},
+        submitted_date = coalesce(${submittedOn}::date, submitted_date),
         next_action_date = ${stageChanged ? autoFollowUpDate(cadenceFor(settings, syncPriority), newStage, bid.next_action_date) : bid.next_action_date},
         handoff_triggered_at = ${stageChanged && newStage === "complete" ? bid.handoff_triggered_at || new Date().toISOString() : bid.handoff_triggered_at},
         handoff_status = ${stageChanged && newStage === "complete" ? bid.handoff_status || "pending" : bid.handoff_status},
@@ -4994,7 +5078,8 @@ async function bidBoardCron(env) {
     if (!st.enabled) return;
     const h = etHour();
     if (h < BB_HOURS_ET[0] || h > BB_HOURS_ET[1]) return;
-    await runBidBoardSync(env, sql, { mode: "auto" });
+    const scan = await runBidBoardSync(env, sql, { mode: "auto" });
+    if (scan.ok) await dailyAgeing(env, sql);
   } catch (e) {
     console.log("bid board sync failed:", e.message);
   }
@@ -5359,6 +5444,14 @@ async function handleRequest(request, env) {
       if (url.pathname === "/admin/set-aside" && request.method === "POST") {
         if (!isCrmAdmin(auth.user)) return withRefresh(forbidden("Admin access required."));
         return withRefresh(await setAsideCards(request, sql, auth.user));
+      }
+      if (url.pathname === "/admin/ageing/settings" && request.method === "POST") {
+        if (!isCrmAdmin(auth.user)) return withRefresh(forbidden("Admin access required."));
+        return withRefresh(await handleAgeingSettings(request, sql, auth.user));
+      }
+      if (url.pathname === "/admin/ageing/run" && request.method === "POST") {
+        if (!isCrmAdmin(auth.user)) return withRefresh(forbidden("Admin access required."));
+        return withRefresh(await handleAgeingRun(request, env, sql, auth.user));
       }
       if (url.pathname === "/admin/service-key-use" && request.method === "GET") {
         if (!isCrmAdmin(auth.user)) return withRefresh(forbidden("Admin access required."));

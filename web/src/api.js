@@ -140,6 +140,7 @@ export const api = {
   answerChase: (bidId, body) => request(`/bids/${bidId}/chase`, { method: "POST", body }),
   refreshFromProcore: (bidId) => request(`/bids/${bidId}/refresh-from-procore`, { method: "POST" }),
   agingPreview: () => request(`/bids/aging-preview`),
+  setAgeing: (enabled) => request(`/admin/ageing/settings`, { method: "POST", body: { enabled } }),
   setAwardStatus: (bidId, status) => request(`/bids/${bidId}/award-status`, { method: "POST", body: { status } }),
   einbauNotAwarded: (bidId, reasonId, note) => request(`/bids/${bidId}/award-status`, { method: "POST", body: { action: "einbau_not_awarded", reason_id: reasonId, note } }),
   lostReasons: () => request(`/lost-reasons`),

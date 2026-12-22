@@ -85,7 +85,7 @@ export async function readOneBid(env, id) {
   if (r.status === 429) return { ok: false, stopped: "rate_limited", backoff_until: r.rate.reset ? new Date(Number(r.rate.reset) * 1000 + 5000).toISOString() : null };
   if (!r.ok) return { ok: false, stopped: `http_${r.status}` };
   const rec = r.data?.data || r.data;
-  return rec && rec.id ? { ok: true, rec } : { ok: false, stopped: "empty" };
+  return rec && rec.id ? { ok: true, rec, rate: r.rate } : { ok: false, stopped: "empty" };
 }
 
 export { procoreConfigured };

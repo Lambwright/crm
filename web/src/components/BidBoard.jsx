@@ -29,9 +29,17 @@ export default function BidBoard({ user, access, assignableUsers = [], onNotific
   const [sortKey, setSortKey] = useState("updated");
   const [dragOverStage, setDragOverStage] = useState(null);
   const [draggingId, setDraggingId] = useState(null);
-  // Bids that look old enough for the next bucket: a preview for estimators, nothing is moved.
+  // Bids old enough for the next bucket, and whether the daily run that moves them is on.
   const [aging, setAging] = useState(null);
   const [agingOpen, setAgingOpen] = useState(false);
+  const [agingBusy, setAgingBusy] = useState(false);
+  async function toggleAgeing() {
+    const on = !aging.enabled;
+    if (on && !window.confirm(`Turn on automatic moves?\n\nEvery morning CRM will move bids that are old enough to their next bucket, in Procore and in CRM. ${aging.items.length} would move at the next run.`)) return;
+    setAgingBusy(true);
+    try { await api.setAgeing(on); setAging(await api.agingPreview()); } catch (e) { setError(e.message); }
+    setAgingBusy(false);
+  }
 
   const load = useCallback(() => {
     setLoading(true);
@@ -124,19 +132,25 @@ export default function BidBoard({ user, access, assignableUsers = [], onNotific
         <button className="btn btn-ghost btn-sm" onClick={load} disabled={loading}>{loading ? "↻ …" : "↻ Refresh"}</button>
       </div>
       {error && <div className="card" style={{ color: "var(--red)" }}>{error}</div>}
-      {aging && aging.items.length > 0 && (
+      {aging && (aging.items.length > 0 || aging.last_run || can?.admin === true) && (
         <div className="card" style={{ marginBottom: 12 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
             <div>
-              <strong>{aging.items.length}</strong> bid{aging.items.length === 1 ? "" : "s"} look old enough for the next bucket.
-              <span className="field-help" style={{ marginLeft: 8 }}>Preview only. Nothing has been moved.</span>
+              <strong>{aging.items.length}</strong> bid{aging.items.length === 1 ? " is" : "s are"} old enough for the next bucket.
+              <span className="field-help" style={{ marginLeft: 8 }}>
+                {aging.enabled ? "Automatic moves are on: they go every morning." : "Automatic moves are off."}
+                {aging.last_run ? ` Last run ${fmtDay(new Date(aging.last_run.at).toLocaleDateString("en-CA"))}: ${aging.last_run.moved.length} moved${aging.last_run.failed.length ? `, ${aging.last_run.failed.length} failed` : ""}.` : ""}
+              </span>
             </div>
-            <button className="btn btn-ghost btn-sm" onClick={() => setAgingOpen((o) => !o)}>{agingOpen ? "Hide" : "Show"}</button>
+            <div style={{ display: "flex", gap: 8 }}>
+              {can?.admin === true && <button className="btn btn-ghost btn-sm" disabled={agingBusy} onClick={toggleAgeing}>{aging.enabled ? "Turn off" : "Turn on"}</button>}
+              <button className="btn btn-ghost btn-sm" onClick={() => setAgingOpen((o) => !o)}>{agingOpen ? "Hide" : "Show"}</button>
+            </div>
           </div>
           {agingOpen && (
             <>
               <table className="data-table" style={{ marginTop: 10 }}>
-                <thead><tr><th>Bid</th><th>Now</th><th>Would move to</th><th className="num">Days</th><th>Counted</th></tr></thead>
+                <thead><tr><th>Bid</th><th>Now</th><th>Moves to</th><th className="num">Days</th><th>Counted</th></tr></thead>
                 <tbody>
                   {aging.items.map((it) => (
                     <tr key={it.id} style={{ cursor: "pointer" }} onClick={() => setSelectedId(it.id)}>
@@ -149,8 +163,13 @@ export default function BidBoard({ user, access, assignableUsers = [], onNotific
                   ))}
                 </tbody>
               </table>
+              {aging.last_run?.failed.length > 0 && (
+                <div className="field-help" style={{ marginTop: 8, color: "var(--red)" }}>
+                  {aging.last_run.failed.map((f) => <div key={f.id}>{f.name}: {f.why}</div>)}
+                </div>
+              )}
               <div className="field-help" style={{ marginTop: 8 }}>
-                The clock starts at submission: at 30 days a bid moves to Active (30-60 days), at 60 to Active (60-90+ days), at 120 to On Hold (120 days+), where it stays until moved by hand.
+                The clock starts at submission: at 30 days a bid moves to Active (30-60 days), at 60 to Active (60-90+ days), at 120 to On Hold (120 days+), where it stays until moved by hand. A bid someone moves back gets a full stay in that bucket first.
                 {aging.unknown_age > 0 ? ` ${aging.unknown_age} bids have no age yet (they fill in on the next scan).` : ""}
               </div>
             </>
