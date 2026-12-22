@@ -291,10 +291,13 @@ function CardBody({ bid, nameOf, onChanged, onEmail, onCall, onOpenBid }) {
         <span className="fu-end"><EinbauNotAwarded bid={bid} onDone={onChanged} /></span>
       </div>
       {error && <div style={{ color: "var(--red)", gridColumn: "1 / -1" }}>{error}</div>}
-      <div>{detail ? <BidNotes bid={bid} notes={detail.notes || []} onSaved={(notes) => { setDetail((d) => ({ ...d, notes })); onChanged?.(); }} /> : <span className="row-secondary">Loading notes…</span>}</div>
-      <div>
+      <div className="fu-panel">{detail ? <BidNotes bid={bid} notes={detail.notes || []} onSaved={(notes) => { setDetail((d) => ({ ...d, notes })); onChanged?.(); }} /> : <span className="row-secondary">Loading notes…</span>}</div>
+      <div className="fu-side">
+        <div className="fu-panel">
         <div className="card-title" style={{ marginBottom: 6 }}>Contact</div>
-        <div style={{ marginBottom: 12, overflowWrap: "anywhere" }}>{[contact.name, contact.email, contact.phone].filter(Boolean).join(" · ") || "No contact on this bid"}</div>
+        <div style={{ overflowWrap: "anywhere" }}>{[contact.name, contact.email, contact.phone].filter(Boolean).join(" · ") || "No contact on this bid"}</div>
+        </div>
+        <div className="fu-panel">
         <div className="card-title" style={{ marginBottom: 6 }}>Contact history</div>
         {detail && !emails.length && <div className="field-help">Nothing logged yet.</div>}
         {emails.slice(0, 6).map((e) => (
@@ -304,6 +307,7 @@ function CardBody({ bid, nameOf, onChanged, onEmail, onCall, onOpenBid }) {
           </div>
         ))}
         {emails.length > 6 && <div className="field-help">{emails.length - 6} older, in the full bid.</div>}
+        </div>
       </div>
     </div>
   );

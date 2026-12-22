@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { api } from "../api.js";
 import { FLAGS } from "../flags.js";
 
@@ -45,6 +45,29 @@ export function FlagPicker({ bid, onDone }) {
   );
 }
 
+// One note in its own box. A long one (a pasted email, say) shows its first lines until it is opened.
+function Note({ children, meta }) {
+  const [open, setOpen] = useState(false);
+  const [long, setLong] = useState(false);
+  const body = useRef(null);
+  useLayoutEffect(() => {
+    const el = body.current;
+    if (open || !el) return undefined;
+    const measure = () => setLong(el.scrollHeight > el.clientHeight + 2);
+    measure();
+    const watch = new ResizeObserver(measure);
+    watch.observe(el);
+    return () => watch.disconnect();
+  }, [children, open]);
+  return (
+    <div className="note-box">
+      <div className="note-meta">{meta}</div>
+      <div ref={body} className={"note-body" + (open ? "" : " clamped")}>{children}</div>
+      {long && <button type="button" className="link-btn note-more" aria-expanded={open} onClick={() => setOpen((o) => !o)}>{open ? "Show less" : "Show more"}</button>}
+    </div>
+  );
+}
+
 // Notes on the bid, shared with the notes on the Procore bid.
 export function BidNotes({ bid, notes, onSaved }) {
   const [text, setText] = useState("");
@@ -67,13 +90,10 @@ export function BidNotes({ bid, notes, onSaved }) {
       {error && <div style={{ color: "var(--red)", marginBottom: 8, fontSize: 12 }}>{error}</div>}
       {!notes.length && <div className="field-help">{bid.procore_bid_board_id ? "No notes yet. Notes added here also go on the Procore bid." : "No notes yet."}</div>}
       {shown.map((n) => (
-        <div key={n.id} className="note">
-          <div style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{n.body}</div>
-          <div className="row-secondary">
-            {n.source === "procore" ? "Written in Procore" : n.author_name || n.author} · {new Date(n.created_at).toLocaleDateString("en-CA")}
-            {n.source === "crm" && n.procore_state === "pending" && bid.procore_bid_board_id ? <span title={n.procore_error || ""}> · not on the Procore bid yet, CRM will keep trying</span> : null}
-          </div>
-        </div>
+        <Note key={n.id} meta={<>
+          <strong>{n.source === "procore" ? "Written in Procore" : n.author_name || n.author}</strong> · {new Date(n.created_at).toLocaleDateString("en-CA")}
+          {n.source === "crm" && n.procore_state === "pending" && bid.procore_bid_board_id ? <span title={n.procore_error || ""}> · not on the Procore bid yet, CRM will keep trying</span> : null}
+        </>}>{n.body}</Note>
       ))}
       {notes.length > 5 && <button className="btn btn-ghost btn-sm" onClick={() => setAll((v) => !v)}>{all ? "Show fewer" : `Show all ${notes.length} notes`}</button>}
     </div>
