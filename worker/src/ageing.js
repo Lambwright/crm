@@ -29,6 +29,9 @@ export function ageBid(b, today) {
   let start = null, basis = null, submitted = null;
   if (b.submitted) { start = b.submitted; basis = "since submitted"; }
   else if (b.stage === "estimating" && b.entered && b.entered >= ENTRY_TRUSTED_FROM) { start = submitted = b.entered; basis = "since it entered Submitted"; }
+  // The field estimating fills in by hand in Procore: a backup for the date CRM captures itself (Ben, 2026-12-22). One in
+  // the future, or long before the bid existed, is a typing mistake.
+  else if (b.date_submitted && b.date_submitted <= today && !(b.created && daysBetween(b.date_submitted, b.created) > 60)) { start = b.date_submitted; basis = "since Procore's Date Submitted"; }
   // A due date before the bid even existed is a typing or reading mistake (a wrong year), so it isn't used.
   else if (b.due && b.due < today && !(b.created && daysBetween(b.due, b.created) > 1)) { start = b.due; basis = "since the bid due date"; }
   // Last resort (Ben, 2026-12-22). It runs a little early, since a bid is created before it is quoted; for bids from the

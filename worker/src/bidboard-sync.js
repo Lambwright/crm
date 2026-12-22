@@ -88,4 +88,28 @@ export async function readOneBid(env, id) {
   return rec && rec.id ? { ok: true, rec, rate: r.rate } : { ok: false, stopped: "empty" };
 }
 
+// The bid's "Date Submitted (Bid Board Only)" custom field: 1 call. Custom fields aren't part of the bid record itself.
+// `date` is null when estimating left it blank; `found` says whether the field came back at all.
+export async function readDateSubmitted(env, id) {
+  const r = await procoreGet(env, `${BID_BOARD_PATH(env)}/${encodeURIComponent(id)}/custom_fields`, { version: "v2.0" });
+  if (r.status === 429) return { ok: false, stopped: "rate_limited", backoff_until: r.rate.reset ? new Date(Number(r.rate.reset) * 1000 + 5000).toISOString() : null };
+  if (!r.ok) return { ok: false, stopped: `http_${r.status}`, rate: r.rate };
+  const body = r.data?.data ?? r.data;
+  const list = Array.isArray(body) ? body : Array.isArray(body?.custom_fields) ? body.custom_fields : [];
+  const f = list.find((x) => /^date submitted/i.test(String(x?.name ?? x?.label ?? "").trim()));
+  const m = /^(\d{4}-\d{2}-\d{2})/.exec(String(f?.value ?? ""));
+  return { ok: true, found: Boolean(f), date: m ? m[1] : null, rate: r.rate, fields: list.length };
+}
+
+// Procore's short window allows 25 calls. Waits for its reset when nearly out; false when that is too far off.
+export async function paceProcore(rate, keep = 2) {
+  const remaining = rate?.remaining == null ? null : Number(rate.remaining);
+  const reset = Number(rate?.reset);
+  if (remaining == null || remaining > keep || !reset) return true;
+  const wait = reset * 1000 - Date.now() + 1000;
+  if (wait > 60000) return false;
+  if (wait > 0) await sleep(wait);
+  return true;
+}
+
 export { procoreConfigured };

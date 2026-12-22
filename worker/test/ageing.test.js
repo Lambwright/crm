@@ -32,6 +32,13 @@ describe("ageBid", () => {
   it("ignores the board re-sort of Nov 18 as a move back", () => {
     expect(go({ stage: "bid_submitted", submitted: ago(125), last_from: "in_progress", last_moved: "2026-11-18" })).toBe("in_progress");
   });
+  it("uses Procore's Date Submitted after CRM's own date and before the due date", () => {
+    const b = { stage: "bid_submitted", date_submitted: "2026-10-14", due: "2026-10-09", created: "2026-09-28" };
+    expect(ageBid(b, T)).toMatchObject({ basis: "since Procore's Date Submitted", days: 69, to: "accepted" });
+    expect(ageBid({ ...b, submitted: ago(10) }, T)).toMatchObject({ basis: "since submitted", due: false });
+    expect(ageBid({ stage: "estimating", entered: ago(3), date_submitted: ago(50) }, T).basis).toBe("since it entered Submitted");
+    for (const bad of [ago(-5), "2025-10-14"]) expect(ageBid({ ...b, date_submitted: bad }, T).basis).toBe("since the bid due date");
+  });
   it("ignores a due date from before the bid existed (wrong year)", () => {
     expect(ageBid({ stage: "bid_submitted", due: "2025-10-09", created: "2026-10-05" }, T)).toMatchObject({ basis: "since it was created", days: 78, to: "accepted" });
   });

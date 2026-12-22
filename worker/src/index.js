@@ -54,7 +54,7 @@
 //    row (netsuite_sync_status/netsuite_sync_error) and never blocks the save.
 
 import { neon } from "@neondatabase/serverless";
-import { readBoardPages, readOneBid, toRow, isActiveRecord } from "./bidboard-sync.js";
+import { readBoardPages, readOneBid, readDateSubmitted, paceProcore, toRow, isActiveRecord } from "./bidboard-sync.js";
 import { procoreConfigured } from "./procore.js";
 import { procoreBidShape, procoreWriteStatus } from "./procore.js";
 import { AGEING_RULES, ageBid, submittedDateOnMove } from "./ageing.js";
@@ -3404,7 +3404,7 @@ async function handleBidProcoreRefresh(bidId, sql, env, user) {
 // ---------------------------------------------------------------------------
 // Ageing (Ben, 2026-12-15/22): moves submitted bids to the next Bid Board bucket as they age. Off until an admin turns it
 // on (Pipeline page); the list of what is due shows either way. A bid's age counts from its submitted date; without one,
-// from the day it entered Submitted, else its bid due date, else its created date.
+// from the day it entered Submitted, else Procore's own Date Submitted field, else its bid due date, else its created date.
 // ---------------------------------------------------------------------------
 // The rules themselves are in ageing.js.
 const AGEING_KEY = "bid_ageing"; // crm_kv: { enabled, set_by, set_at, last_day, last_run }
@@ -3421,6 +3421,7 @@ async function ageingPlan(sql) {
     select b.id, b.project_name, b.stage, b.procore_bid_board_id, b.client_award_status, c.name as company_name,
       to_char(b.submitted_date, 'YYYY-MM-DD') as submitted, to_char(b.bid_due_date, 'YYYY-MM-DD') as due,
       to_char(b.procore_status_changed_at at time zone 'America/Toronto', 'YYYY-MM-DD') as entered,
+      to_char(b.procore_submitted_date, 'YYYY-MM-DD') as date_submitted,
       to_char(b.created_at at time zone 'America/Toronto', 'YYYY-MM-DD') as created,
       h.from_stage as last_from, to_char(h.changed_at at time zone 'America/Toronto', 'YYYY-MM-DD') as last_moved
     from bids b left join companies c on c.id = b.company_id
@@ -3442,6 +3443,39 @@ async function handleAgingPreview(sql, user) {
   if (!canMoveStages(user)) return forbidden("Only estimators and admins can see this.");
   const st = await ageingState(sql);
   return json({ ...(await ageingPlan(sql)), rule: AGEING_RULES, enabled: Boolean(st.enabled), last_run: st.last_run || null });
+}
+
+// Reads Procore's "Date Submitted" for the ageing bids CRM has no submitted date of its own for, about once a day each.
+const SUBMITTED_FILL_PER_RUN = 80;
+async function fillSubmittedDates(env, sql, limit) {
+  const out = { calls: 0, dated: 0, blank: 0, field_missing: 0, stopped: null, backoff_until: null };
+  if (limit <= 0) return out;
+  const due = await sql`
+    select id, procore_bid_board_id from bids
+    where stage in ('estimating', 'bid_submitted', 'accepted') and source_archived = false and procore_bid_board_id is not null
+      and submitted_date is null and (procore_submitted_checked_at is null or procore_submitted_checked_at < now() - interval '20 hours')
+    order by procore_submitted_checked_at nulls first limit ${limit}`;
+  for (const b of due) {
+    const r = await readDateSubmitted(env, b.procore_bid_board_id);
+    out.calls++;
+    if (r.stopped === "rate_limited") { out.stopped = r.stopped; out.backoff_until = r.backoff_until || new Date(Date.now() + 15 * 60000).toISOString(); break; }
+    if (!r.ok) { out.stopped = r.stopped; if (out.calls >= 3 && !out.dated && !out.blank) break; continue; }
+    if (r.date) out.dated++; else out.blank++;
+    if (!r.found) out.field_missing++;
+    await sql`update bids set procore_submitted_date = ${r.date}::date, procore_submitted_checked_at = now() where id = ${b.id}`;
+    if (!(await paceProcore(r.rate))) { out.stopped = "short_window_far"; break; }
+  }
+  return out;
+}
+// Admin: read a batch now rather than waiting for the hourly scans.
+async function handleSubmittedFill(env, sql) {
+  const st = await bbState(sql);
+  if (st.backoff_until && new Date(st.backoff_until) > new Date()) return json({ error: "procore_busy", backoff_until: st.backoff_until }, 503);
+  const hourKey = new Date().toISOString().slice(0, 13);
+  const used = st.hour?.key === hourKey ? st.hour.calls : 0;
+  const r = await fillSubmittedDates(env, sql, Math.min(40, BB_HOURLY_CALL_CAP - used));
+  await kvSet(sql, BB_KEY, { ...st, hour: { key: hourKey, calls: used + r.calls }, backoff_until: r.backoff_until || st.backoff_until || null });
+  return json({ ...r, used_this_hour: used + r.calls });
 }
 
 // Makes the moves, in Procore first (writeStageToProcore), then in CRM. Each bid is re-read from Procore just before its
@@ -3466,14 +3500,7 @@ async function runAgeing(env, sql, { limit = AGEING_MOVES_PER_RUN, by = "daily r
     if (!seen.ok) { out.failed.push({ ...line, why: `Couldn't read it in Procore (${seen.stopped})` }); if (++refusals >= 5) { out.stopped = "too_many_failures"; break; } continue; }
     if (seen.rec.archived || String(seen.rec.status || "").toLowerCase() !== it.from) { out.skipped.push({ ...line, why: "Changed in Procore since the last scan" }); continue; }
 
-    // The short window allows 25 calls: wait for its reset when nearly out.
-    const remaining = seen.rate?.remaining == null ? null : Number(seen.rate.remaining);
-    const reset = Number(seen.rate?.reset);
-    if (remaining != null && remaining <= 2 && reset) {
-      const wait = reset * 1000 - Date.now() + 1000;
-      if (wait > 60000) { out.stopped = "rate_limited"; break; }
-      if (wait > 0) await new Promise((r) => setTimeout(r, wait));
-    }
+    if (!(await paceProcore(seen.rate))) { out.stopped = "rate_limited"; break; }
     const [bid] = await sql`select * from bids where id = ${it.id}`;
     if (!bid || bid.stage !== it.from) { out.skipped.push({ ...line, why: "Changed in CRM" }); continue; }
     const write = await writeStageToProcore(env, sql, bid, it.to);
@@ -4444,6 +4471,14 @@ SELF_MIGRATIONS.push({
   ],
 });
 SELF_MIGRATIONS.push({
+  // Procore's "Date Submitted (Bid Board Only)" custom field, filled in by hand there; a backup for bids.submitted_date.
+  id: "043_procore_submitted_date",
+  statements: [
+    `alter table bids add column if not exists procore_submitted_date date`,
+    `alter table bids add column if not exists procore_submitted_checked_at timestamptz`,
+  ],
+});
+SELF_MIGRATIONS.push({
   // How often the shared SCOUT key is still used, per route per day (see noteKeyUse).
   id: "042_service_key_use",
   statements: [`create table if not exists service_key_use (route text not null, day date not null, hits integer not null default 0, last_at timestamptz, primary key (route, day))`],
@@ -4936,17 +4971,19 @@ export async function runBidBoardSync(env, sql, { mode = "auto", dry = false } =
 
   let fill = { calls: 0 };
   if (!dry && !read.stopped) fill = await fillBidContacts(env, sql, Math.min(CONTACT_FILL_PER_RUN, BB_HOURLY_CALL_CAP - used - read.calls));
+  let dates = { calls: 0 };
+  if (!dry && !read.stopped && !fill.backoff_until) dates = await fillSubmittedDates(env, sql, Math.min(SUBMITTED_FILL_PER_RUN, BB_HOURLY_CALL_CAP - used - read.calls - fill.calls));
   const last = {
-    at: now.toISOString(), mode: full ? "full" : "regular", dry, calls: read.calls + fill.calls, contact_calls: fill.calls, pages_read: read.byPage.size,
+    at: now.toISOString(), mode: full ? "full" : "regular", dry, calls: read.calls + fill.calls + dates.calls, contact_calls: fill.calls, submitted_dates: dates, pages_read: read.byPage.size,
     records, active_records: active, stopped: read.stopped, complete: Boolean(full ? read.ended && !read.stopped : !read.stopped),
     reconcile: rec,
   };
   await kvSet(sql, BB_KEY, {
     ...st, pages,
     last_full_at: full && read.ended && !read.stopped ? now.toISOString() : st.last_full_at,
-    backoff_until: read.backoff_until || fill.backoff_until || null,
+    backoff_until: read.backoff_until || fill.backoff_until || dates.backoff_until || null,
     last_run: last,
-    hour: { key: hourKey, calls: used + read.calls + fill.calls },
+    hour: { key: hourKey, calls: used + read.calls + fill.calls + dates.calls },
   });
   return { ok: !read.stopped, ...last, backoff_until: read.backoff_until || null };
 }
@@ -5445,6 +5482,10 @@ async function handleRequest(request, env) {
       if (url.pathname === "/admin/set-aside" && request.method === "POST") {
         if (!isCrmAdmin(auth.user)) return withRefresh(forbidden("Admin access required."));
         return withRefresh(await setAsideCards(request, sql, auth.user));
+      }
+      if (url.pathname === "/admin/ageing/read-dates" && request.method === "POST") {
+        if (!isCrmAdmin(auth.user)) return withRefresh(forbidden("Admin access required."));
+        return withRefresh(await handleSubmittedFill(env, sql));
       }
       if (url.pathname === "/admin/ageing/settings" && request.method === "POST") {
         if (!isCrmAdmin(auth.user)) return withRefresh(forbidden("Admin access required."));
