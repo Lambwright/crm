@@ -446,3 +446,6 @@ input[type="date"]::-webkit-calendar-picker-indicator { filter: invert(0.7); }
 .controls-foot label { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text-secondary); cursor: pointer; }
 .fu-end { margin-left: auto; }
 .fu-award { color: var(--text-primary); font-weight: 600; }
+/* Small headings stay readable on a coloured card. */
+.fu-card.flagged .kv-label, .fu-card.flagged .card-title { color: #C9C2B4; }
+.fu-card.important .kv-label, .fu-card.important .card-title { color: #E4E9DC; }
