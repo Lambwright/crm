@@ -347,8 +347,12 @@ function canSeeAllBids(user) {
 function ownsBid(user, bid) {
   return Boolean(bid) && (bid.owner_username === user.username || bid.estimator_username === user.username);
 }
+// A follow-up manager works the whole follow-up list, whoever a bid is assigned to (Ben, 2026-12-22): every bid that is past
+// "Submitted (30 days)", which stays with estimating.
+const MANAGED_STAGES = ["bid_submitted", "accepted", "in_progress", "delayed"];
+const managesBid = (user, bid) => isFollowupManager(user) && Boolean(bid) && MANAGED_STAGES.includes(bid.stage);
 function bidAccessDenied(user, bid) {
-  return canSeeAllBids(user) || ownsBid(user, bid) ? null : forbidden("This bid isn't assigned to you.");
+  return canSeeAllBids(user) || ownsBid(user, bid) || managesBid(user, bid) ? null : forbidden("This bid isn't assigned to you.");
 }
 // Same as bidAccessDenied, plus anyone a colleague has asked to try this client (an open help request).
 async function bidAccess(sql, user, bid) {
@@ -2224,9 +2228,9 @@ async function handleFollowupDashboard(env, sql, user) {
   for (const l of logged) if (stats.has(l.logged_by)) { const st = stats.get(l.logged_by); st.logged_7d = l.d7; st.logged_30d = l.d30; }
   const team = [...stats.values()].map((x) => ({ ...x, logged_7d: x.logged_7d || 0, logged_30d: x.logged_30d || 0 })).sort((a, b) => b.overdue - a.overdue || b.open - a.open);
 
-  // The bids worth acting on: overdue, never given a date, or without an owner once past the estimating hold.
+  // Bids waiting for an owner, once past the estimating hold. Assigned ones are worked from the Follow-ups tab (Ben, 2026-12-22).
   const work = bids
-    .filter((b) => isUnassigned(b) || daysOver(b) == null || daysOver(b) > 0)
+    .filter(isUnassigned)
     .slice(0, 400)
     .map((b) => ({
       id: b.id, project_name: b.project_name, company_name: b.company_name, stage: b.stage,
@@ -2693,7 +2697,8 @@ async function handleBidPatch(id, request, sql, env, user) {
   const accessDenied = bidAccessDenied(user, existing[0]);
   if (accessDenied) return accessDenied;
   // A PM works their own follow-ups: next action and who the contact is, nothing else.
-  const patchable = canSeeAllBids(user) ? BID_PATCHABLE : ["next_action", "next_action_date", "contact_id"];
+  // A follow-up manager can also hand the bid to someone else.
+  const patchable = canSeeAllBids(user) ? BID_PATCHABLE : ["next_action", "next_action_date", "contact_id", ...(isFollowupManager(user) ? ["owner_username"] : [])];
   const fields = Object.keys(body).filter((k) => patchable.includes(k));
   if (!fields.length) return json({ error: "no_valid_fields", detail: `Patchable fields: ${BID_PATCHABLE.join(", ")}` }, 400);
 
@@ -3604,10 +3609,8 @@ async function handleNotificationAck(id, sql, user) {
 // ---------------------------------------------------------------------------
 
 async function handleFollowupsList(url, sql, user) {
-  // A PM only ever gets their own; so does anyone without the follow-up
-  // manager capability who didn't ask for everything (estimators keep the
-  // "My bids only" toggle they had).
-  const mine = url.searchParams.get("mine") === "1" || !canSeeAllBids(user);
+  // A PM only ever gets their own. Estimators, admins and follow-up managers have the "My bids only" toggle.
+  const mine = url.searchParams.get("mine") === "1" || !(canSeeAllBids(user) || isFollowupManager(user));
   const upcoming = url.searchParams.get("upcoming") === "1";
   // "Mine" = bids I own, plus bids I'm the estimator on while they're still new (estimating alone
   // looks after a bid's first follow-ups). Archived-in-Procore bids are off the board and stay off.
@@ -3904,6 +3907,7 @@ async function handleAccess(env, user) {
     blacklist: canManageBlacklist(user),
     handoff_status: canSetHandoffStatus(user),
     all_bids: canSeeAllBids(user),
+    all_followups: canSeeAllBids(user) || isFollowupManager(user),
     followup_dashboard: canSeeFollowupDashboard(user),
     followup_rules_direct: canEditRulesDirectly(user),
     followup_manager: isFollowupManager(user),

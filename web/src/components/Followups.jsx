@@ -49,6 +49,8 @@ export default function Followups({ user, access, assignableUsers = [], onNotifi
     setSelected({ id: bid.id, prefillEmail: draft });
   }
 
+  const whoLabel = (u) => (u ? assignableUsers.find((p) => p.username === u)?.displayName || u : "unassigned");
+
   function handleChanged() {
     load();
     onNotificationsChanged?.();
@@ -57,7 +59,7 @@ export default function Followups({ user, access, assignableUsers = [], onNotifi
   return (
     <>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
-        {access?.can?.all_bids === false ? (
+        {access?.can?.all_followups === false ? (
           <span className="field-help">Showing the follow-ups assigned to you.</span>
         ) : (
           <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--text-secondary)" }}>
@@ -121,7 +123,7 @@ export default function Followups({ user, access, assignableUsers = [], onNotifi
                 </div>
               </div>
               <div className="row-secondary">{STAGE_LABELS[bid.stage]}</div>
-              <div className="row-secondary">{bid.owner_username || bid.estimator_username || "unassigned"}</div>
+              <div className="row-secondary">{whoLabel(bid.owner_username || bid.estimator_username)}</div>
               <div className="row-secondary" style={{ color: overdue === null ? "var(--text-tertiary)" : overdue > 0 ? "var(--red)" : "var(--yellow, #c9a227)" }}>
                 {overdue === null ? "never set" : overdue > 0 ? `${overdue} day${overdue === 1 ? "" : "s"} overdue` : "due today"}
               </div>

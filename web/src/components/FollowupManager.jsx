@@ -192,7 +192,6 @@ function CadenceEditor({ cadence, priorityCadence, holdDays, canEditDirectly, ma
 export default function FollowupManager() {
   const [data, setData] = useState(null);
   const [error, setError] = useState(null);
-  const [filter, setFilter] = useState("attention");
   const [search, setSearch] = useState("");
   const [picked, setPicked] = useState(() => new Set());
   const [assignTo, setAssignTo] = useState("");
@@ -210,12 +209,10 @@ export default function FollowupManager() {
     if (!data) return [];
     const q = search.trim().toLowerCase();
     return data.work.filter((w) => {
-      if (filter === "unassigned" && !w.unassigned) return false;
-      if (filter === "overdue" && !(w.days_overdue != null && w.days_overdue > 0)) return false;
       if (q && !(`${w.project_name} ${w.company_name || ""}`.toLowerCase().includes(q))) return false;
       return true;
     });
-  }, [data, filter, search]);
+  }, [data, search]);
 
   if (error) return <div className="card" style={{ color: "var(--red)" }}>{error}</div>;
   if (!data) return <Loading />;
@@ -261,37 +258,31 @@ export default function FollowupManager() {
         </tbody>
       </table>
 
-      <div className="card-title">Assign follow-ups</div>
+      <div className="card-title">Unassigned follow-ups</div>
+      <p className="field-help" style={{ marginBottom: 8 }}>A bid leaves this list once it's assigned. To see or reassign everyone's bids, go to the Follow-ups tab and untick "My bids only".</p>
       <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", marginBottom: 8 }}>
-        <div className="tabs" style={{ marginBottom: 0 }}>
-          {[["attention", "Needs attention"], ["unassigned", "Unassigned"], ["overdue", "Overdue"]].map(([k, l]) => (
-            <button key={k} className={`tab ${filter === k ? "active" : ""}`} onClick={() => setFilter(k)}>{l}</button>
-          ))}
-        </div>
         <input placeholder="Search project or client…" value={search} onChange={(e) => setSearch(e.target.value)} style={{ maxWidth: 260 }} />
         <select value={assignTo} onChange={(e) => setAssignTo(e.target.value)}>
           <option value="">Assign selected to…</option>
           {people2.map((p) => <option key={p.username} value={p.username}>{p.displayName || p.username}</option>)}
         </select>
         <button className="btn btn-accent btn-sm" disabled={!!busy || !picked.size || !assignTo || !data.can.assign} onClick={() => assign(assignTo)}>Assign {picked.size || ""}</button>
-        <button className="btn btn-ghost btn-sm" disabled={!!busy || !picked.size || !data.can.assign} onClick={() => assign(null)}>Unassign</button>
       </div>
       {msg && <div className="field-help" style={{ marginBottom: 8 }}>{msg}</div>}
       <div style={{ maxHeight: 360, overflowY: "auto", marginBottom: 24 }}>
         <table className="data-table">
-          <thead><tr><th><input type="checkbox" checked={allPicked} onChange={(e) => setPicked(e.target.checked ? new Set(work.map((w) => w.id)) : new Set())} /></th><th>Project</th><th>Client</th><th>Stage</th><th>Assigned</th><th>Follow-up</th></tr></thead>
+          <thead><tr><th><input type="checkbox" checked={allPicked} onChange={(e) => setPicked(e.target.checked ? new Set(work.map((w) => w.id)) : new Set())} /></th><th>Project</th><th>Client</th><th>Stage</th><th>Follow-up</th></tr></thead>
           <tbody>
             {work.map((w) => (
               <tr key={w.id}>
                 <td><input type="checkbox" checked={picked.has(w.id)} onChange={() => toggle(w.id)} /></td>
                 <td>{w.priority ? "🔥 " : ""}{w.project_name}{w.slowed ? <span className="row-secondary"> · slowed</span> : null}</td><td>{w.company_name || "—"}</td><td>{STAGE_LABELS[w.stage] || w.stage}</td>
-                <td>{w.owner_username ? name(people2, w.owner_username) : w.estimating_hold ? <span className="row-secondary">estimating{w.estimator_username ? ` (${name(people2, w.estimator_username)})` : ""}</span> : <span className="row-secondary">unassigned</span>}</td>
                 <td style={{ color: w.days_overdue != null && w.days_overdue > 0 ? "var(--red)" : undefined }}>
                   {w.days_overdue == null ? "no date" : w.days_overdue > 0 ? `${w.days_overdue} day${w.days_overdue === 1 ? "" : "s"} overdue` : w.days_overdue === 0 ? "due today" : `due in ${-w.days_overdue} days`}
                 </td>
               </tr>
             ))}
-            {work.length === 0 && <tr><td colSpan={6} className="empty-state">Nothing here.</td></tr>}
+            {work.length === 0 && <tr><td colSpan={5} className="empty-state">Every open bid has someone assigned.</td></tr>}
           </tbody>
         </table>
       </div>
