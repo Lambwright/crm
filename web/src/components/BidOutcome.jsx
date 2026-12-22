@@ -4,6 +4,8 @@ import { api } from "../api.js";
 
 // Did the client win the project, and if so did they pick Einbau? Used on the follow-up list and in the bid pop-out.
 export const AWARD_LABELS = { unknown: "Unknown", no_decision: "No decision", awarded: "Awarded", not_awarded: "Not awarded" };
+// "No decision" is no longer offered: the "Still waiting" flag covers it (Ben, 2026-12-22). A bid that already has it still shows it.
+const choices = (current) => Object.entries(AWARD_LABELS).filter(([k]) => k !== "no_decision" || current === k);
 const errorText = (e) => e.data?.detail || e.data?.error || e.message;
 
 // "Awarded" puts the bid on the priority schedule; "Not awarded" moves it to Lost (CNA) in Procore and CRM.
@@ -19,7 +21,7 @@ export function AwardSelect({ bid, onDone }) {
   return (
     <>
       <select aria-label="Client award status" value={bid.client_award_status || "unknown"} disabled={busy} onChange={(e) => pick(e.target.value)}>
-        {Object.entries(AWARD_LABELS).map(([k, label]) => <option key={k} value={k}>{label}</option>)}
+        {choices(bid.client_award_status).map(([k, label]) => <option key={k} value={k}>{label}</option>)}
       </select>
       {error && <div className="control-error">{error}</div>}
     </>
