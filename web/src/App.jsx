@@ -98,6 +98,17 @@ export default function App() {
     try { window.EinbauFestive && window.EinbauFestive.init({ app: "CRM" }); } catch (e) { /* decorations are optional */ }
   }, [authState]);
 
+  // How tall the sticky header is, so the long tables stop below it (.table-scroll).
+  useEffect(() => {
+    const header = document.querySelector(".header");
+    if (!header) return undefined;
+    const set = () => document.documentElement.style.setProperty("--header-h", `${header.offsetHeight}px`);
+    set();
+    const observer = new ResizeObserver(set);
+    observer.observe(header);
+    return () => observer.disconnect();
+  }, [authState]);
+
   function handleLoggedIn(u) {
     setUser(u);
     setAuthState("in");

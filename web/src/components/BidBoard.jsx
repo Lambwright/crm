@@ -1,12 +1,17 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api } from "../api.js";
 import { BOARD_STAGES, NOT_PROCORE_BUCKETS, STAGE_LABELS, STAGE_MOVES_ENABLED, STAGE_REQUIREMENTS } from "../stages.js";
+import { flagLabel, flagOf } from "../flags.js";
 import BidDetail from "./BidDetail.jsx";
 
 // A follow-up date is a plain calendar day (no time), shown like "Dec 9". The server sends it as a
 // timestamp at midnight UTC, so only the date part is used, and it is placed at midday so no time
 // zone can move it to another day.
 const fmtDay = (d) => new Date(String(d).slice(0, 10) + "T12:00:00").toLocaleDateString("en-CA", { month: "short", day: "numeric" });
+
+const CLOSED = ["complete", "lost", "no_bid"];
+// Archived in Procore while still open, and not yet taken off the pipeline here. The server uses the same test.
+const archivedToMatch = (b) => b.source_archived && !b.archive_matched_at && !CLOSED.includes(b.stage);
 
 const SORTS = {
   updated: { label: "Recently updated", cmp: (a, b) => new Date(b.updated_at) - new Date(a.updated_at) },
@@ -64,7 +69,7 @@ export default function BidBoard({ user, access, assignableUsers = [], onNotific
 
   const q = search.trim().toLowerCase();
   const visible = useMemo(
-    () => bids.filter((b) => !q || (b.project_name || "").toLowerCase().includes(q) || (b.company_name || "").toLowerCase().includes(q)),
+    () => bids.filter((b) => !(b.archive_matched_at && !CLOSED.includes(b.stage))).filter((b) => !q || (b.project_name || "").toLowerCase().includes(q) || (b.company_name || "").toLowerCase().includes(q)),
     [bids, q]
   );
 
@@ -78,6 +83,17 @@ export default function BidBoard({ user, access, assignableUsers = [], onNotific
     const active = stageBids.filter((b) => b.has_activity).sort(cmp);
     const rest = stageBids.filter((b) => !b.has_activity).sort(cmp);
     return [...active, ...rest];
+  }
+
+  // Matches Procore: takes archived bids off the pipeline. One bid is checked with Procore first.
+  const archived = bids.filter(archivedToMatch);
+  const [matching, setMatching] = useState(null); // a bid id, or "all"
+  async function matchArchived(ids, key) {
+    if (key === "all" && !window.confirm(`Take ${ids.length} archived bids off the pipeline?\n\nThey are archived in Procore already. Nothing changes in Procore, and a bid comes back here if someone brings it back there.`)) return;
+    setMatching(key);
+    setError(null);
+    try { await api.matchArchived(ids); handleChanged(); } catch (e) { setError(e.data?.detail || e.message); }
+    setMatching(null);
   }
 
   async function handleDrop(toStage) {
@@ -132,6 +148,12 @@ export default function BidBoard({ user, access, assignableUsers = [], onNotific
         <button className="btn btn-ghost btn-sm" onClick={load} disabled={loading}>{loading ? "↻ …" : "↻ Refresh"}</button>
       </div>
       {error && <div className="card" style={{ color: "var(--red)" }}>{error}</div>}
+      {canMove && archived.length > 0 && (
+        <div className="card" style={{ marginBottom: 12, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+          <div><strong>{archived.length}</strong> bid{archived.length === 1 ? " is" : "s are"} archived in Procore but still on this page.</div>
+          <button className="btn btn-ghost btn-sm" disabled={Boolean(matching)} onClick={() => matchArchived(archived.map((b) => b.id), "all")}>{matching === "all" ? "…" : "Take them all off"}</button>
+        </div>
+      )}
       {aging && (aging.items.length > 0 || aging.last_run || can?.admin === true) && (
         <div className="card" style={{ marginBottom: 12 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
@@ -192,9 +214,13 @@ export default function BidBoard({ user, access, assignableUsers = [], onNotific
                 onDragLeave={() => setDragOverStage((s) => (s === stage ? null : s))}
                 onDrop={(e) => { e.preventDefault(); handleDrop(stage); }}
               >
-                {stageBids.map((bid) => (
+                {stageBids.map((bid, i) => {
+                  const flag = CLOSED.includes(bid.stage) ? null : flagOf(bid);
+                  return (
                   <div
-                    className={`pipeline-card${draggingId === bid.id ? " dragging" : ""}`}
+                    {...(i === 0 ? { "data-einbau-card": "", "data-einbau-web": "br" } : {})}
+                    style={flag ? { "--fl": flag.rgb } : undefined}
+                    className={`pipeline-card${flag ? " flagged" : ""}${flag?.important ? " important" : ""}${draggingId === bid.id ? " dragging" : ""}`}
                     key={bid.id}
                     draggable={canMove}
                     onDragStart={(e) => { e.dataTransfer.setData("text/plain", bid.id); setDraggingId(bid.id); }}
@@ -205,6 +231,7 @@ export default function BidBoard({ user, access, assignableUsers = [], onNotific
                       {bid.stage === "delayed" && <span className="hot-lead-flame" title="On Watch List">🔥 </span>}
                       {bid.project_name}
                     </div>
+                    {flag && !flag.plain && flag.key !== "hot" && <div className="pipeline-flag">{flagLabel(bid)}</div>}
                     <div className="pipeline-card-company">{bid.company_name || "—"}{bid.company_hot_lead && bid.client_priority !== false ? " · priority client" : ""}</div>
                     {["missing", "not_in_directory"].includes(bid.procore_contact_state) && ["estimating", "bid_submitted", "accepted", "in_progress", "delayed"].includes(bid.stage) && (
                       <div style={{ fontSize: 10, color: "var(--yellow)", marginBottom: 4 }} title="Follow-ups need a primary contact who is a person in the Procore directory">
@@ -219,9 +246,10 @@ export default function BidBoard({ user, access, assignableUsers = [], onNotific
                         ⚠ Company not linked
                       </div>
                     )}
-                    {bid.source_archived && (
-                      <div style={{ fontSize: 10, color: "var(--yellow)", marginBottom: 4 }} title="Archived in Procore but still open here — needs a manual close-out">
-                        🗄 Archived in Procore, still open here
+                    {archivedToMatch(bid) && (
+                      <div className="pipeline-archived">
+                        <span title="Someone archived this bid in Procore while it was still open">🗄 Archived in Procore</span>
+                        {canMove && <button type="button" className="btn btn-ghost" disabled={Boolean(matching)} title="Checks Procore now, then takes this bid off the pipeline" onClick={(e) => { e.stopPropagation(); matchArchived([bid.id], bid.id); }}>{matching === bid.id ? "…" : "Match Procore"}</button>}
                       </div>
                     )}
                     <div className="pipeline-card-meta">
@@ -229,7 +257,8 @@ export default function BidBoard({ user, access, assignableUsers = [], onNotific
                       <span title="The day the next follow-up on this bid is due">{bid.next_action_date ? `Follow-up: ${fmtDay(bid.next_action_date)}` : ""}</span>
                     </div>
                   </div>
-                ))}
+                  );
+                })}
                 {stageBids.length === 0 && <div className="empty-state" style={{ padding: 12, fontSize: 11 }}>—</div>}
               </div>
             </div>

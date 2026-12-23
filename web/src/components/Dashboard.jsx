@@ -1,7 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../api.js";
 import { STAGE_LABELS, STAGE_ORDER } from "../stages.js";
-import Tip from "./Tip.jsx";
+import CardBoard, { cleanLayout, defaultLayout } from "./CardBoard.jsx";
+import DataTable from "./DataTable.jsx";
+import { fmtMoney, fmtNum } from "./dashboardCards.jsx";
 import CustomerTable from "./CustomerTable.jsx";
 import Loading from "./Loading.jsx";
 
@@ -31,21 +33,6 @@ const BASES = [
   { key: "count", label: "# Bids" },
   { key: "value", label: "$ Value" },
 ];
-
-const RATE_MODES = [
-  { key: "pipeline", label: "Pipeline" },
-  { key: "decided", label: "Decided" },
-];
-
-function fmtMoney(n) {
-  return `$${Math.round(n || 0).toLocaleString()}`;
-}
-function fmtNum(n) {
-  return Number(n || 0).toLocaleString();
-}
-function fmtPct(n) {
-  return n != null ? `${Math.round(n * 100)}%` : "—";
-}
 
 // Monday-to-Sunday dates for the week-based ranges, computed the same way the
 // worker does, so the caption under the tabs says exactly what's included.
@@ -82,6 +69,15 @@ export default function Dashboard() {
   const [rateMode, setRateMode] = useState("pipeline");
   const [summary, setSummary] = useState(null);
   const [error, setError] = useState(null);
+  // The cards, as this person arranged them. Saved a moment after the last change.
+  const [layout, setLayout] = useState(null);
+  const cardSave = useRef(null);
+  useEffect(() => { api.getDashboardCards().then((r) => setLayout(cleanLayout(r.layout))).catch(() => setLayout(defaultLayout())); }, []);
+  function changeLayout(next) {
+    setLayout(next);
+    clearTimeout(cardSave.current);
+    cardSave.current = setTimeout(() => api.saveDashboardCards(next).catch(() => {}), 600);
+  }
   // Custom range: inclusive dates from the pickers (YYYY-MM-DD). Defaults to
   // the current fiscal year so switching to Custom starts from something sensible.
   const [from, setFrom] = useState(`${FY_NOW - 1}-10-01`);
@@ -97,14 +93,13 @@ export default function Dashboard() {
   }, [range, from, to]);
 
   if (error) return <div className="card" style={{ color: "var(--red)" }}>{error}</div>;
-  if (!summary || (summary.period && summary.period.key !== range)) return <Loading />;
+  if (!layout || !summary || (summary.period && summary.period.key !== range)) return <Loading />;
 
   const rangeInfo = range === "custom"
     ? { key: "custom", label: "Custom range", phrase: `from ${from || "the beginning"} to ${to || "today"}` }
     : RANGES.find((r) => r.key === range);
-  const byStage = Object.fromEntries((summary.by_stage || []).map((r) => [r.stage, r]));
   const openRows = (summary.by_stage || []).filter((r) => !["complete", "lost", "no_bid"].includes(r.stage));
-  const totalPipeline = openRows.reduce((sum, r) => sum + Number(r.pipeline_value || 0), 0);
+  const openValue = openRows.reduce((sum, r) => sum + Number(r.pipeline_value || 0), 0);
   const openCount = openRows.reduce((sum, r) => sum + Number(r.count || 0), 0);
 
   const isValue = basis === "value";
@@ -119,11 +114,11 @@ export default function Dashboard() {
   const overallRate = isPipeline ? pipelineRate : decidedRate;
 
   const archivedNote = summary.include_archived ? "archived bids included" : "archived bids excluded";
-  const statusNote = `Judged by when each bid was actually decided (moved to Awarded or Lost), not when it was created. Bids from the one-time historical import have no recorded decision date, so their bid due date stands in for it.`;
-
-  const valueNote = isValue
-    ? "An Awarded bid counts at its confirmed final value where one was entered, otherwise at its estimate (most older wins never had a final value keyed in); Lost and still-active bids count at their estimate."
-    : null;
+  const cardData = {
+    summary, rangeInfo, isValue, isPipeline, show, archivedNote, openCount, openValue, rateMode, setRateMode,
+    pipeline, decided, pipelineRate, decidedRate, overallRate, won: wonLost.complete, lost: wonLost.lost,
+  };
+  const stageRows = STAGE_ORDER.map((s, i) => ({ order: i, ...(summary.by_stage || []).find((r) => r.stage === s) })).filter((r) => r.stage);
 
   return (
     <>
@@ -154,128 +149,19 @@ export default function Dashboard() {
       </div>
       <p className="field-help" style={{ marginBottom: 14 }}>{periodCaption(range, summary.period, rangeInfo)}</p>
 
-      <div className="kv-grid" style={{ marginBottom: 20 }}>
-        <div className="card">
-          <Tip label="Open pipeline">
-            Bids created {rangeInfo.phrase} that are still being worked — anything not yet Awarded, Lost or No Bid.<br /><br />
-            <strong>{fmtNum(openCount)} open bids</strong> with a combined estimate of <strong>{fmtMoney(totalPipeline)}</strong>.
-            A bid with no estimate yet counts as $0 in the dollar figure.
-          </Tip>
-          <div className="kv-value mono stat">{isValue ? fmtMoney(totalPipeline) : fmtNum(openCount)}</div>
-        </div>
-
-        <div className="card">
-          <Tip label={isPipeline ? "Win rate (pipeline)" : "Win rate (decided)"}>
-            {isPipeline ? (
-              <>
-                Of everything that's actually been bid — bids decided {rangeInfo.phrase}, plus bids created {rangeInfo.phrase} that are
-                still active past the qualification stage (Submitted through Watch List) — what share are wins, counted by {isValue ? "dollar value" : "number of bids"}.
-                RFQ, Invitation and Estimating Queue aren't counted (nothing's been bid yet); {archivedNote}.<br /><br />
-                <strong>{show(pipeline?.complete)} Awarded</strong> ÷ (<strong>{show(pipeline?.complete)}</strong> Awarded + <strong>{show(pipeline?.lost)}</strong> Lost + <strong>{show(pipeline?.midlate)}</strong> still active) = <strong>{fmtPct(pipelineRate)}</strong>
-              </>
-            ) : (
-              <>
-                Of bids decided {rangeInfo.phrase} — Awarded or Lost, {archivedNote} — what share were wins, counted by{" "}
-                {isValue ? "dollar value" : "number of bids"}. Bids still in play don't dilute it.<br /><br />
-                <strong>{show(decided?.complete)} Awarded</strong> ÷ (<strong>{show(decided?.complete)}</strong> Awarded + <strong>{show(decided?.lost)}</strong> Lost) = <strong>{fmtPct(decidedRate)}</strong>
-              </>
-            )}
-            {valueNote && <><br /><br />{valueNote}</>}
-            <br /><br />{statusNote}
-          </Tip>
-          <div className="kv-value mono stat">{fmtPct(overallRate)}</div>
-          <div className="tabs" style={{ marginTop: 8, marginBottom: 0 }}>
-            {RATE_MODES.map((m) => (
-              <button key={m.key} className={`tab ${rateMode === m.key ? "active" : ""}`} onClick={() => setRateMode(m.key)} style={{ padding: "2px 8px", fontSize: 11 }}>
-                {m.label}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <div className="card">
-          <Tip label="Won / Lost (decided in period)">
-            Bids decided {rangeInfo.phrase} — Awarded and Lost ({archivedNote}), counted by {isValue ? "dollar value" : "number of bids"}.
-            The same figures sit behind the win rate. Switch between "# Bids" and "$ Value" at the top right to see both.<br /><br />{statusNote}
-          </Tip>
-          <div className="kv-value mono stat">{show(wonLost.complete)} / {show(wonLost.lost)}</div>
-        </div>
-
-        <div className="card">
-          <Tip label="Total bids tracked (created in period)">
-            Every bid created {rangeInfo.phrase}, whatever stage it's in now — including ones still in RFQ or Estimating,
-            and ones already Awarded, Lost or No Bid.<br /><br />
-            <strong>{fmtNum(summary.total_bids)} bids</strong>, of which {fmtNum(summary.valued_count)} have an estimate, totalling <strong>{fmtMoney(summary.total_value)}</strong>.
-          </Tip>
-          <div className="kv-value mono stat">{isValue ? fmtMoney(summary.total_value) : fmtNum(summary.total_bids)}</div>
-        </div>
-
-        <div className="card">
-          <Tip label="Avg bid value">
-            The average estimate across bids created {rangeInfo.phrase} that have one. Bids with no estimate yet are left
-            out so they don't drag the average down.<br /><br />
-            <strong>{fmtMoney(summary.total_value)}</strong> ÷ <strong>{fmtNum(summary.valued_count)}</strong> bids with an estimate = <strong>{fmtMoney(summary.avg_bid_value)}</strong>.
-          </Tip>
-          <div className="kv-value mono stat">{fmtMoney(summary.avg_bid_value)}</div>
-        </div>
-
-        <div className="card">
-          <Tip label="Avg won bid value">
-            The average value of a bid Awarded {rangeInfo.phrase} ({archivedNote}). An Awarded bid counts at its
-            confirmed final value where one was entered, otherwise at its estimate; bids with neither are left out.<br /><br />
-            <strong>{fmtMoney(summary.pipeline_win_rate_value_components?.complete)}</strong> across{" "}
-            <strong>{fmtNum(summary.avg_won_value_count)}</strong> won bids with a value = <strong>{summary.avg_won_value != null ? fmtMoney(summary.avg_won_value) : "—"}</strong>.<br /><br />
-            For comparison, the average <em>lost</em> bid is {summary.avg_lost_value != null ? fmtMoney(summary.avg_lost_value) : "—"} ({fmtNum(summary.avg_lost_value_count)} with a value) — which is why winning
-            by number of bids and by dollars give such different rates.
-          </Tip>
-          <div className="kv-value mono stat">{summary.avg_won_value != null ? fmtMoney(summary.avg_won_value) : "—"}</div>
-        </div>
-
-        <div className="card">
-          <Tip label="Overdue follow-ups">
-            Open bids created {rangeInfo.phrase} whose follow-up date has passed with nothing done about it.
-            Logging a tender email on a bid resets its follow-up date; how many days each stage waits is set on the
-            Follow-up manager tab.<br /><br />
-            <strong>{fmtNum(summary.overdue_followups)}</strong> overdue right now.
-          </Tip>
-          <div className="kv-value mono stat" style={{ color: summary.overdue_followups > 0 ? "var(--red)" : undefined }}>{fmtNum(summary.overdue_followups)}</div>
-        </div>
-
-        <div className="card">
-          <Tip label={`Follow-ups completed (${rangeInfo.label})`}>
-            Outbound tender emails logged {rangeInfo.phrase} — one each time someone uses "Open in mail app &amp; log" on a bid.
-            It counts every logged email, not only ones sent from the Follow-ups tab.<br /><br />
-            <strong>{fmtNum(summary.followups_completed)}</strong> logged {rangeInfo.phrase}.
-          </Tip>
-          <div className="kv-value mono stat">{fmtNum(summary.followups_completed)}</div>
-        </div>
-
-        <div className="card">
-          <Tip label="Priority clients">
-            Customers currently flagged as priority clients: estimators proceed with their estimates whatever the RFQ scores. This one ignores the
-            date filter — it's a count of flags in place right now. A flag prompts for renewal at 30 days and clears itself at 37
-            unless someone renews it or an admin makes it permanent.<br /><br />
-            <strong>{fmtNum(summary.hot_leads)}</strong> flagged.
-          </Tip>
-          <div className="kv-value mono stat">🔥 {fmtNum(summary.hot_leads)}</div>
-        </div>
-      </div>
+      <CardBoard layout={layout} onChange={changeLayout} data={cardData} />
 
       <div className="card-title">Pipeline by stage</div>
-      <div className="row-list" style={{ marginBottom: 24 }}>
-        {STAGE_ORDER.map((stage) => {
-          const row = byStage[stage];
-          if (!row) return null;
-          return (
-            <div key={stage} style={{ display: "flex", justifyContent: "space-between", padding: "8px 12px", background: "var(--bg-card)", border: "1px solid var(--border-color)", borderRadius: "var(--radius-sm)" }}>
-              <span>{STAGE_LABELS[stage]}</span>
-              <span className="row-amount">{row.count} bids · {fmtMoney(row.pipeline_value)}</span>
-            </div>
-          );
-        })}
-      </div>
+      <DataTable
+        rows={stageRows} rowKey={(r) => r.stage} start={{ key: "order", dir: "asc" }} empty="No bids in this period."
+        cols={[
+          { key: "order", label: "Stage", render: (r) => STAGE_LABELS[r.stage] },
+          { key: "count", label: "Bids", num: true, render: (r) => fmtNum(r.count) },
+          { key: "pipeline_value", label: "Value", num: true, render: (r) => fmtMoney(r.pipeline_value) },
+        ]}
+      />
 
-      <div style={{ marginBottom: 24 }}>
+      <div>
         <CustomerTable
           key={range}
           rows={summary.by_company || []}
@@ -287,49 +173,33 @@ export default function Dashboard() {
         />
       </div>
 
-      <div style={{ marginBottom: 20 }}>
+      <div>
         <div className="card-title">Why we lose when the client awards elsewhere (ENA)</div>
-        <table className="data-table">
-          <thead>
-            <tr><th>Reason</th><th className="num">Bids</th><th className="num">Quoted value</th></tr>
-          </thead>
-          <tbody>
-            {(summary.ena_reasons || []).map((r) => (
-              <tr key={r.label}>
-                <td>{r.label}</td>
-                <td className="num">{r.count}</td>
-                <td className="num">{fmtMoney(r.value)}</td>
-              </tr>
-            ))}
-            {(!summary.ena_reasons || summary.ena_reasons.length === 0) && (
-              <tr><td colSpan={3} className="empty-state">No Lost (ENA) bids with a reason in this period yet. The reason is picked when someone marks a bid "Einbau not awarded".</td></tr>
-            )}
-          </tbody>
-        </table>
-        <div className="field-help" style={{ marginTop: 6 }}>Counted by the date the bid was closed. Quoted value is the submitted value, or the estimate when none was entered.</div>
+        <DataTable
+          rows={summary.ena_reasons || []} rowKey={(r) => r.label} start={{ key: "count", dir: "desc" }}
+          empty={'No Lost (ENA) bids with a reason in this period yet. The reason is picked when someone marks a bid "Einbau not awarded".'}
+          cols={[
+            { key: "label", label: "Reason" },
+            { key: "count", label: "Bids", num: true, render: (r) => fmtNum(r.count) },
+            { key: "value", label: "Quoted value", num: true, render: (r) => fmtMoney(r.value) },
+          ]}
+        />
+        <div className="field-help" style={{ margin: "-18px 0 24px" }}>Counted by the date the bid was closed. Quoted value is the submitted value, or the estimate when none was entered.</div>
       </div>
 
       <div>
         <div className="card-title">By region</div>
-        <table className="data-table">
-          <thead>
-            <tr><th>Region</th><th className="num">Bids</th><th className="num">Won</th><th className="num">Lost</th><th className="num">Total value</th></tr>
-          </thead>
-          <tbody>
-            {(summary.by_region || []).map((r) => (
-              <tr key={r.region}>
-                <td>{r.region}</td>
-                <td className="num">{r.bid_count}</td>
-                <td className="num">{r.won_count}</td>
-                <td className="num">{r.lost_count}</td>
-                <td className="num">{fmtMoney(r.total_value)}</td>
-              </tr>
-            ))}
-            {(!summary.by_region || summary.by_region.length === 0) && (
-              <tr><td colSpan={5} className="empty-state">No region data yet — set a company's region under Companies.</td></tr>
-            )}
-          </tbody>
-        </table>
+        <DataTable
+          rows={summary.by_region || []} rowKey={(r) => r.region} start={{ key: "total_value", dir: "desc" }}
+          empty="No region data yet. Set a company's region under Companies."
+          cols={[
+            { key: "region", label: "Region" },
+            { key: "bid_count", label: "Bids", num: true, render: (r) => fmtNum(r.bid_count) },
+            { key: "won_count", label: "Won", num: true, render: (r) => fmtNum(r.won_count) },
+            { key: "lost_count", label: "Lost", num: true, render: (r) => fmtNum(r.lost_count) },
+            { key: "total_value", label: "Total value", num: true, render: (r) => fmtMoney(r.total_value) },
+          ]}
+        />
       </div>
     </>
   );

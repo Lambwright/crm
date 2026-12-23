@@ -180,18 +180,18 @@ export default function Followups({ user, access, assignableUsers = [], onNotifi
       {!bids && !error && <Loading />}
       {bids && !shown.length && !error && <div className="empty-state">{applied.length ? "No bids match these filters." : "No open bids to follow up."}</div>}
       {shown.length > 0 && (
+        <div className="table-shell" data-einbau-card="" data-einbau-web="br"><div className="table-wrap table-scroll fu-scroll">
         <div className="fu-grid fu-head">
           <span className="fu-main"><SortBy k="name" sort={sort} onSort={toggleSort} /> <SortBy k="client" sort={sort} onSort={toggleSort} /></span>
           {["value", "email", "call", "due", "owner"].map((k) => <span key={k} className={k === "value" ? "fu-num" : ""}><SortBy k={k} sort={sort} onSort={toggleSort} /></span>)}
           <span />
         </div>
-      )}
-      <div className="row-list">
         {shown.map((bid) => (
           <Card key={bid.id} bid={bid} today={today} nameOf={nameOf} open={openId === bid.id} onToggle={() => setOpenId((cur) => (cur === bid.id ? null : bid.id))}
             onChanged={handleChanged} onEmail={() => emailClient(bid)} onCall={() => setSelected({ id: bid.id, tab: "call" })} onOpenBid={() => setSelected({ id: bid.id })} />
         ))}
-      </div>
+        </div></div>
+      )}
       {printing && (
         <PrintFollowups orientation={printing} title={`CRM - Bid follow-up - ${today}`} bids={shown} applied={applied} sortLabel={sortLabel} total={totalText} nameOf={nameOf} money={money} onDone={() => setPrinting(null)} />
       )}

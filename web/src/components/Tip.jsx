@@ -4,8 +4,10 @@
 // and, based on the tooltips and info here, understand how we came to these
 // numbers"). Pure CSS hover, see .stat-tooltip-* in theme.css.
 export default function Tip({ label, children, className = "kv-label" }) {
+  // Opens leftwards when there isn't room on the right.
+  const place = (e) => e.currentTarget.classList.toggle("to-left", e.currentTarget.getBoundingClientRect().left + 330 > window.innerWidth);
   return (
-    <div className={`${className} stat-tooltip-wrap`}>
+    <div className={`${className} stat-tooltip-wrap`} onMouseEnter={place}>
       {label}
       <span className="stat-tooltip-icon">?</span>
       <div className="stat-tooltip-popup">{children}</div>

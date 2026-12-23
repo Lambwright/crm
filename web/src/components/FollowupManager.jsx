@@ -128,14 +128,16 @@ function AddRule({ people, onAdded }) {
 
 const CADENCE_STAGES = ["estimating", "bid_submitted", "accepted", "in_progress", "delayed"];
 
-function CadenceEditor({ cadence, holdDays, canEditDirectly, managers, onSaved }) {
+function CadenceEditor({ cadence, priorityCadence, holdDays, canEditDirectly, managers, onSaved }) {
   const [editing, setEditing] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [draft, setDraft] = useState({});
+  const [draftPriority, setDraftPriority] = useState({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
   const start = () => {
     setDraft(Object.fromEntries(CADENCE_STAGES.map((k) => [k, String(cadence[k] ?? "")])));
+    setDraftPriority(Object.fromEntries(CADENCE_STAGES.map((k) => [k, String((priorityCadence || {})[k] ?? "")])));
     setError(null);
     setEditing(true);
   };
@@ -144,6 +146,7 @@ function CadenceEditor({ cadence, holdDays, canEditDirectly, managers, onSaved }
     try {
       await api.saveCadence(
         Object.fromEntries(CADENCE_STAGES.map((k) => [k, Number(draft[k])])),
+        Object.fromEntries(CADENCE_STAGES.map((k) => [k, Number(draftPriority[k])])),
         Number(holdDays ?? 15),
       );
       setEditing(false);
@@ -162,12 +165,13 @@ function CadenceEditor({ cadence, holdDays, canEditDirectly, managers, onSaved }
       </div>
       <p className="field-help" style={{ marginBottom: 8, maxWidth: 720 }}>
         Days between follow-ups on an open bid, by stage. Logging a contact restarts the clock using these numbers. Changes apply to dates set from now on; dates already on bids stay as they are. 0 means no follow-ups at that stage.
-        Every bid follows the same schedule, priority or not.
+        Priority bids use the second row: SCOUT Tier A, a priority client's bid (unless it was marked Not Priority), and any bid the client has been awarded. Both rows start out the same.
       </p>
       <table className="data-table">
         <thead><tr><th />{CADENCE_STAGES.map((k) => <th key={k} className="num">{STAGE_LABELS[k] || k}</th>)}</tr></thead>
         <tbody>
-          <tr><td>Days</td>{CADENCE_STAGES.map((k) => <td key={k} className="num">{cell(draft, setDraft, cadence, k)}</td>)}</tr>
+          <tr><td>Normal</td>{CADENCE_STAGES.map((k) => <td key={k} className="num">{cell(draft, setDraft, cadence, k)}</td>)}</tr>
+          <tr><td>Priority</td>{CADENCE_STAGES.map((k) => <td key={k} className="num">{cell(draftPriority, setDraftPriority, priorityCadence, k)}</td>)}</tr>
         </tbody>
       </table>
       <p className="field-help" style={{ marginTop: 8 }}>
@@ -283,7 +287,7 @@ export default function FollowupManager() {
         </table>
       </div>
 
-      {data.cadence && <CadenceEditor cadence={data.cadence} holdDays={data.estimating_hold_days} canEditDirectly={data.can.edit_rules_directly} managers={managers} onSaved={load} />}
+      {data.cadence && <CadenceEditor cadence={data.cadence} priorityCadence={data.priority_cadence} holdDays={data.estimating_hold_days} canEditDirectly={data.can.edit_rules_directly} managers={managers} onSaved={load} />}
 
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
         <div className="card-title">Auto-assignment rules</div>

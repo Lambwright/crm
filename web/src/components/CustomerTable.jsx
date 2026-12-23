@@ -118,12 +118,12 @@ export default function CustomerTable({ rows, basis, mode, overallRate, periodPh
         <span className="field-help">Click a column to sort. Overall {isPipeline ? "pipeline" : "decided"} win rate for comparison: <strong>{fmtPct(overallRate)}</strong></span>
       </div>
 
-      <table className="data-table">
+      <div className="table-shell" data-einbau-card="" data-einbau-web="br"><div className="table-wrap"><table className="table">
         <thead>
           <tr>
             {COLS.map((c) => (
-              <th key={c.key} className={c.num ? "num" : undefined} style={{ cursor: "pointer", userSelect: "none" }} onClick={() => toggleSort(c)}>
-                {c.label}{sort.key === c.key ? (sort.dir === "asc" ? " ▲" : " ▼") : ""}
+              <th key={c.key} className={c.num ? "num" : undefined}>
+                <button type="button" className={"th-sort" + (sort.key === c.key ? " is-on" : "")} onClick={() => toggleSort(c)}>{c.label}{sort.key === c.key ? (sort.dir === "asc" ? " ▲" : " ▼") : ""}</button>
               </th>
             ))}
           </tr>
@@ -131,7 +131,7 @@ export default function CustomerTable({ rows, basis, mode, overallRate, periodPh
         <tbody>
           {shown.map((r) => (
             <tr key={r.id}>
-              <td>{r.name}</td>
+              <td className="wrap">{r.name}</td>
               <td className="num">{money(r.created)}</td>
               <td className="num" style={{ color: r.won > 0 ? "var(--green)" : undefined }}>{money(r.won)}</td>
               <td className="num" style={{ color: r.lost > 0 ? "var(--text-tertiary)" : undefined }}>{money(r.lost)}</td>
@@ -148,8 +148,8 @@ export default function CustomerTable({ rows, basis, mode, overallRate, periodPh
             <tr><td colSpan={COLS.length} className="empty-state">No bids in this period.</td></tr>
           )}
         </tbody>
-      </table>
-      <div className="field-help" style={{ marginTop: 6 }}>
+      </table></div></div>
+      <div className="field-help" style={{ margin: "-18px 0 24px" }}>
         Showing {shown.length} of {sorted.length} customers.
       </div>
     </div>

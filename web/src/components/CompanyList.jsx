@@ -2,6 +2,7 @@ import Loading from "./Loading.jsx";
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../api.js";
 import { ACCOUNT_SEGMENT_LABELS, ACCOUNT_SEGMENTS } from "../stages.js";
+import DataTable from "./DataTable.jsx";
 import CompanyDetail from "./CompanyDetail.jsx";
 import NetSuiteSync from "./NetSuiteSync.jsx";
 import ContactsImport from "./ContactsImport.jsx";
@@ -10,17 +11,17 @@ function fmtMoney(n) {
   return `$${Math.round(n || 0).toLocaleString()}`;
 }
 
-// Sorted entirely client-side — the company list is already fully loaded for
-// search/segment filtering, so there's no reason to round-trip to the worker
-// just to reorder what's already in memory.
-const SORT_COLUMNS = {
-  name: { label: "Company", get: (c) => (c.name || "").toLowerCase(), dir: "asc" },
-  account_segment: { label: "Segment", get: (c) => (ACCOUNT_SEGMENT_LABELS[c.account_segment] || ""), dir: "asc" },
-  bid_count: { label: "Bids", get: (c) => c.bid_count || 0, dir: "desc" },
-  won_count: { label: "Won", get: (c) => c.won_count || 0, dir: "desc" },
-  lost_count: { label: "Lost", get: (c) => c.lost_count || 0, dir: "desc" },
-  total_value: { label: "Total value", get: (c) => c.total_value || 0, dir: "desc" },
-};
+// Sorted in the browser: the whole list is already here for searching.
+const COLS = [
+  { key: "name", label: "Company", get: (c) => (c.name || "").toLowerCase(), render: (c) => (
+    <span className="row-primary">{c.hot_lead && <span className="hot-lead-flame" title="Priority client">🔥</span>}{c.blacklisted && <span title="Blacklisted">⛔</span>}{c.name}</span>
+  ) },
+  { key: "account_segment", label: "Segment", get: (c) => ACCOUNT_SEGMENT_LABELS[c.account_segment] || "", render: (c) => <span className="badge badge-segment">{ACCOUNT_SEGMENT_LABELS[c.account_segment]}</span> },
+  { key: "bid_count", label: "Bids", num: true, get: (c) => c.bid_count || 0 },
+  { key: "won_count", label: "Won", num: true, get: (c) => c.won_count || 0, render: (c) => <span style={{ color: c.won_count > 0 ? "var(--green)" : undefined }}>{c.won_count}</span> },
+  { key: "lost_count", label: "Lost", num: true, get: (c) => c.lost_count || 0, render: (c) => <span style={{ color: c.lost_count > 0 ? "var(--text-secondary)" : undefined }}>{c.lost_count}</span> },
+  { key: "total_value", label: "Total value", num: true, get: (c) => c.total_value || 0, render: (c) => fmtMoney(c.total_value) },
+];
 
 export default function CompanyList({ access }) {
   const canHotLead = access?.can?.hot_lead ?? true; // cosmetic; the worker enforces it
@@ -31,26 +32,8 @@ export default function CompanyList({ access }) {
   const [error, setError] = useState(null);
   const [selectedId, setSelectedId] = useState(null);
   const [expiringHotLeads, setExpiringHotLeads] = useState([]);
-  const [sortKey, setSortKey] = useState("name");
-  const [sortDir, setSortDir] = useState("asc");
   const [showImport, setShowImport] = useState(false);
   const isAdmin = access?.can?.admin === true;
-
-  function toggleSort(key) {
-    if (key === sortKey) {
-      setSortDir((d) => (d === "asc" ? "desc" : "asc"));
-    } else {
-      setSortKey(key);
-      setSortDir(SORT_COLUMNS[key].dir); // each column's natural first click direction
-    }
-  }
-
-  const sortedCompanies = [...companies].sort((a, b) => {
-    const get = SORT_COLUMNS[sortKey].get;
-    const va = get(a), vb = get(b);
-    const cmp = typeof va === "string" ? va.localeCompare(vb) : va - vb;
-    return sortDir === "asc" ? cmp : -cmp;
-  });
 
   const load = useCallback(() => {
     setLoading(true);
@@ -117,35 +100,10 @@ export default function CompanyList({ access }) {
         </div>
       </div>
       {error && <div className="card" style={{ color: "var(--red)" }}>{error}</div>}
-      <div className="row-list">
-        <div className="row-item" style={{ background: "transparent", border: "none", cursor: "default", padding: "0 16px" }}>
-          {Object.entries(SORT_COLUMNS).map(([key, col]) => (
-            <div
-              key={key}
-              className="kv-label"
-              style={{ textAlign: key === "name" || key === "account_segment" ? "left" : "right", cursor: "pointer", userSelect: "none" }}
-              onClick={() => toggleSort(key)}
-            >
-              {col.label}{sortKey === key ? (sortDir === "asc" ? " ▲" : " ▼") : ""}
-            </div>
-          ))}
-        </div>
-        {sortedCompanies.map((c) => (
-          <div className="row-item" key={c.id} onClick={() => setSelectedId(c.id)}>
-            <div className="row-primary">
-              {c.hot_lead && <span className="hot-lead-flame" title="Priority client">🔥</span>}{c.blacklisted && <span title="Blacklisted"> ⛔</span>}
-              {c.name}
-            </div>
-            <div><span className="badge badge-segment">{ACCOUNT_SEGMENT_LABELS[c.account_segment]}</span></div>
-            <div className="row-amount">{c.bid_count}</div>
-            <div className="row-amount" style={{ color: c.won_count > 0 ? "var(--green)" : undefined }}>{c.won_count}</div>
-            <div className="row-amount" style={{ color: c.lost_count > 0 ? "var(--text-tertiary)" : undefined }}>{c.lost_count}</div>
-            <div className="row-amount">{fmtMoney(c.total_value)}</div>
-          </div>
-        ))}
-        {loading && companies.length === 0 && <Loading />}
-        {!loading && companies.length === 0 && <div className="empty-state">No companies match.</div>}
-      </div>
+      {loading && companies.length === 0 && <Loading />}
+      {!(loading && companies.length === 0) && !error && (
+        <DataTable rows={companies} rowKey={(c) => c.id} cols={COLS} start={{ key: "name", dir: "asc" }} onRow={(c) => setSelectedId(c.id)} tall scroll empty="No companies match." />
+      )}
 
       {selectedId && (
         <CompanyDetail id={selectedId} canHotLead={canHotLead} can={access?.can} onClose={() => setSelectedId(null)} onChanged={load} />
