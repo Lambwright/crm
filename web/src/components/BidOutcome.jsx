@@ -8,7 +8,7 @@ export const AWARD_LABELS = { unknown: "Unknown", no_decision: "No decision", aw
 const choices = (current) => Object.entries(AWARD_LABELS).filter(([k]) => k !== "no_decision" || current === k);
 const errorText = (e) => e.data?.detail || e.data?.error || e.message;
 
-// "Awarded" puts the bid on the priority schedule; "Not awarded" moves it to Lost (CNA) in Procore and CRM.
+// "Awarded" moves the bid to Watch List; "Not awarded" moves it to Lost (CNA) in Procore and CRM.
 export function AwardSelect({ bid, onDone }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);

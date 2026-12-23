@@ -1,11 +1,7 @@
-// Which bids are priority, and which go to Watch List by themselves (Ben and the estimators, 2026-12-22). Pure, so it can be tested.
+// Which bids go to Watch List by themselves (Ben and the estimators, 2026-12-22). Pure, so it can be tested.
 //   client_priority  the choice made for a priority client's bid, in SCOUT's pop-up or on the bid: true = Priority,
 //                    false = Not Priority (treated like any other bid, whatever it scored), null = nobody was asked.
-// `hot` = the client is a priority client and isn't blacklisted. The SQL in index.js (PRIORITY) says the same thing.
-export function isPriorityBid(bid, hot) {
-  if (bid.client_award_status === "awarded" || bid.client_priority === true) return true;
-  return bid.client_priority !== false && (bid.scout_tier === "A" || Boolean(hot));
-}
+// Priority changes where a bid sits, not how often it is followed up: that is the same for every bid (Ben, 2026-12-23).
 // Why a bid belongs on Watch List once its 30 days in Submitted are up, or null. A priority client alone isn't enough:
 // they send small jobs too, so someone has to have picked Priority.
 export function watchReason(bid) {

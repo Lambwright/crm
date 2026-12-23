@@ -423,7 +423,7 @@ export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, 
                 <label>Priority client: treat this bid as{" "}
                   <select aria-label="Priority or not" value={bid.client_priority == null ? "" : bid.client_priority ? "priority" : "not_priority"} disabled={busy} onChange={(e) => setClientPriority(e.target.value)}>
                     {bid.client_priority == null && <option value="" disabled>Not chosen yet</option>}
-                    <option value="priority">Priority: followed up more often, goes to Watch List</option>
+                    <option value="priority">Priority: goes to Watch List</option>
                     <option value="not_priority">Not Priority: a normal bid</option>
                   </select>
                 </label>
@@ -441,9 +441,9 @@ export default function BidDetail({ id, user, onClose, onChanged, prefillEmail, 
             </div>
           </div>
         )}
-        {(bid.priority_reasons || []).length > 0 ? (
+        {bid.watch_reason ? (
           <div className="field-help" style={{ marginBottom: 6 }}>
-            Priority bid: {(bid.priority_reasons || []).join(", ")}. It is chased on the shorter priority schedule.
+            Goes to Watch List 30 days after it is submitted: {bid.watch_reason === "SCOUT scored it Tier A" ? "SCOUT scored it Tier A" : "it was marked Priority"}.
           </div>
         ) : null}
         {bid.chase_slowed && (

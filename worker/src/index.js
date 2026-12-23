@@ -60,7 +60,7 @@ import { procoreBidShape, procoreWriteStatus } from "./procore.js";
 import { AGEING_RULES, ageBid, submittedDateOnMove } from "./ageing.js";
 import { NOTE_MAX, procoreText, pullNotes, sendNote } from "./notes.js";
 import { FLAG_NAMES, flagProblem, flagStage } from "./flags.js";
-import { isPriorityBid, nextMove, readChoice } from "./priority.js";
+import { nextMove, readChoice, watchReason } from "./priority.js";
 import { procoreCheck, procoreWebhookRemove, procoreWebhookSetup, procoreWebhookStatus } from "./procore.js";
 
 // ---------------------------------------------------------------------------
@@ -520,7 +520,7 @@ const DEFAULT_CADENCE_DAYS = {
   estimating: 7,     // Submitted (30 days)
   bid_submitted: 14, // Active (30-60 days)
   accepted: 14,      // Active (60-90 days)
-  in_progress: 14,   // On Hold (120 days+)
+  in_progress: 30,   // On Hold (120 days+)
   delayed: 14,       // Watch List
 };
 
@@ -562,34 +562,21 @@ const CADENCE_STAGE_KEYS = Object.keys(DEFAULT_CADENCE_DAYS);
 
 // One row, read-modify-write from the Follow-up manager tab (GET/PATCH
 // /settings below). `cadence` is the code defaults with any per-stage override
-// layered on top; `priorityCadence` is the shorter cadence for priority bids
-// (half the normal days until someone sets it). `estimatingHoldDays` is how
+// layered on top. One schedule for every bid, priority or not (Ben, 2026-12-23);
+// followup_cadence_priority is no longer used. `estimatingHoldDays` is how
 // long a new bid belongs to estimating alone before it needs a follow-up owner.
 // Who can be assigned follow-ups comes from the role matrix (PM level or
 // above), not from a list stored here.
 async function getCrmSettings(sql) {
   const [row] = await sql`select * from crm_settings where singleton = 1`;
   const cadence = { ...DEFAULT_CADENCE_DAYS, ...(row?.followup_cadence_days || {}) };
-  const stored = row?.followup_cadence_priority || {};
-  const priorityCadence = {};
-  for (const k of CADENCE_STAGE_KEYS) priorityCadence[k] = stored[k] !== undefined ? stored[k] : cadence[k] ? Math.max(1, Math.ceil(cadence[k] / 2)) : 0;
   return {
     cadence,
-    priorityCadence,
     estimatingHoldDays: row?.estimating_hold_days ?? 15,
     updated_at: row?.updated_at || null,
     updated_by: row?.updated_by || null,
   };
 }
-
-// Priority bids are chased on the shorter cadence. The rule itself is in priority.js.
-async function bidPriority(sql, bid) {
-  if (isPriorityBid(bid, false)) return true;
-  if (!bid.company_id || bid.client_priority === false) return false;
-  const [c] = await sql`select hot_lead, blacklisted from companies where id = ${bid.company_id}`;
-  return Boolean(c && c.hot_lead && !c.blacklisted);
-}
-const cadenceFor = (settings, priority) => (priority ? settings.priorityCadence : settings.cadence);
 
 // Who owned a bid before and after, for the follow-up manager's review. `rule` names the
 // auto-assignment rule kind when a rule did it.
@@ -803,7 +790,7 @@ async function handleScoutIntake(request, sql) {
       ) values (
         ${rfq_ref}, ${project_name}, ${company.id}, ${contactRow ? contactRow.id : null}, ${qualification_result || "pending_review"},
         ${scout_score ?? null}, ${scout_tier ?? null}, ${Boolean(hot_lead_applied)}, ${storedNoBidReason}, ${bid_due_date ?? null}, ${initialStage},
-        ${procore_bid_board_id ?? null}, ${autoFollowUpDate(cadenceFor(settings, isPriorityBid({ scout_tier, client_priority: clientPriority }, company.hot_lead && !company.blacklisted)), initialStage, null)},
+        ${procore_bid_board_id ?? null}, ${autoFollowUpDate(settings.cadence, initialStage, null)},
         ${overrideReason}, ${overrideApprover}, ${clientPriority}, coalesce(${disqualifiers}::jsonb, '[]'::jsonb)
       ) returning *`;
     await sql`insert into bid_stage_history (bid_id, from_stage, to_stage, changed_by, note)
@@ -2203,7 +2190,7 @@ async function handleFollowupDashboard(env, sql, user) {
   const settings = await getCrmSettings(sql);
   const bids = await sql`
     select b.id, b.project_name, b.stage, b.owner_username, b.estimator_username, b.next_action_date, b.created_at,
-      b.chase_slowed, (b.client_award_status = 'awarded' or b.client_priority is true or (b.client_priority is not false and (b.scout_tier is not distinct from 'A' or (coalesce(c.hot_lead, false) and not coalesce(c.blacklisted, false))))) as priority,
+      b.chase_slowed,
       (b.stage = 'estimating') as estimating_hold,
       c.name as company_name, c.region as company_region, c.province as company_province
     from bids b left join companies c on c.id = b.company_id
@@ -2242,7 +2229,7 @@ async function handleFollowupDashboard(env, sql, user) {
       id: b.id, project_name: b.project_name, company_name: b.company_name, stage: b.stage,
       owner_username: b.owner_username, estimator_username: b.estimator_username,
       unassigned: isUnassigned(b), estimating_hold: Boolean(b.estimating_hold && !b.owner_username),
-      priority: Boolean(b.priority), slowed: Boolean(b.chase_slowed),
+      slowed: Boolean(b.chase_slowed),
       next_action_date: dayOf(b.next_action_date), days_overdue: daysOver(b),
       province: provinceOfProject(b.project_name) || b.company_province || null, region: b.company_region || null,
     }));
@@ -2252,7 +2239,7 @@ async function handleFollowupDashboard(env, sql, user) {
   const managers = people.filter((p) => p.extras.includes(EXTRA_FOLLOWUP_MANAGER));
   return json({
     summary, team, work, rules, managers, people,
-    cadence: settings.cadence, priority_cadence: settings.priorityCadence, estimating_hold_days: settings.estimatingHoldDays,
+    cadence: settings.cadence, estimating_hold_days: settings.estimatingHoldDays,
     can: { assign: canAssignFollowups(user), edit_rules_directly: canEditRulesDirectly(user) },
   });
 }
@@ -2679,15 +2666,11 @@ async function handleBidDetail(id, sql, user) {
   const followupEvents = await sql`select id, kind, from_date, to_date, from_user, to_user, reason, by_username, created_at from bid_followup_events where bid_id = ${id} order by created_at desc limit 20`;
   const helpRequests = await sql`select id, from_user, to_user, note, status, created_at from bid_help_requests where bid_id = ${id} and status = 'open' order by created_at`;
   const notes = await loadNotes(sql, id);
-  const priorityReasons = [];
-  if (rows[0].client_priority !== false) {
-    if (rows[0].scout_tier === "A") priorityReasons.push("SCOUT scored it Tier A");
-    if (rows[0].company_hot_lead && !rows[0].company_blacklisted) priorityReasons.push("the client is a priority client");
-    else if (rows[0].client_priority) priorityReasons.push("it was marked Priority");
-  }
-  if (rows[0].client_award_status === "awarded") priorityReasons.push("the client reports the project awarded");
+  // Tells people a bid is headed for Watch List (priority.js has the rule).
+  const beenWatched = history.some((h) => h.from_stage === "delayed" || h.to_stage === "delayed");
+  const goesToWatchList = !beenWatched && ["to_do", "estimating", "bid_submitted", "accepted"].includes(rows[0].stage) ? watchReason(rows[0]) : null;
   return json({
-    bid: { ...rows[0], priority_reasons: priorityReasons },
+    bid: { ...rows[0], watch_reason: goesToWatchList },
     notes, stage_history: history, emails, followup_events: followupEvents, help_requests: helpRequests,
     company_contacts: contacts, scout_latest: runs[0] || null, scout_run_count: runCount,
   });
@@ -2825,7 +2808,7 @@ async function handleBidStageChange(id, request, sql, env, user, opts = {}) {
   // wins over the generic default.
   const merged = { ...bid, ...body, stage: to_stage };
   if (body.next_action_date === undefined) {
-    merged.next_action_date = autoFollowUpDate(cadenceFor(settings, await bidPriority(sql, bid)), to_stage, bid.next_action_date);
+    merged.next_action_date = autoFollowUpDate(settings.cadence, to_stage, bid.next_action_date);
   }
   const [updated] = await sql`
     update bids set
@@ -3100,7 +3083,7 @@ async function handleEmailDelete(bidId, emailId, sql, user) {
     const deliberate = nextDate && moved && dayOf(moved.to_date) === nextDate && nextDate > today && !String(moved.reason || "").startsWith("Set while logging");
     if (!deliberate) {
       const settings = await getCrmSettings(sql);
-      const cad = cadenceFor(settings, await bidPriority(sql, bid));
+      const cad = settings.cadence;
       nextDate = latest
         ? autoFollowUpDate(cad, bid.stage, null, { force: true, today: dayOf(latest.sent_at) })
         : today;
@@ -3158,7 +3141,7 @@ async function handleEmailCreate(bidId, request, sql, user) {
   // so is one chosen right here with "next follow-up".
   const inbound = body.direction === "inbound";
   const settings = await getCrmSettings(sql);
-  const cad = cadenceFor(settings, await bidPriority(sql, bidRows[0]));
+  const cad = settings.cadence;
   let slowed = Boolean(bidRows[0].chase_slowed);
   if (inbound && slowed) { slowed = false; await sql`update bids set chase_slowed = false where id = ${bidId}`; }
   const unanswered = inbound ? 0 : await unansweredContacts(sql, bidId);
@@ -3195,7 +3178,7 @@ async function handleChase(bidId, request, env, sql, user) {
   if (body.responsive === false) {
     const settings = await getCrmSettings(sql);
     const factor = slowFactor(unanswered);
-    nextDate = autoFollowUpDate(cadenceFor(settings, await bidPriority(sql, bid)), bid.stage, null, { force: true, factor, today: userToday(user) });
+    nextDate = autoFollowUpDate(settings.cadence, bid.stage, null, { force: true, factor, today: userToday(user) });
     await sql`update bids set chase_slowed = true, next_action_date = ${nextDate}, updated_at = now() where id = ${bidId}`;
     await sql`insert into bid_followup_events (bid_id, kind, from_date, to_date, reason, by_username)
       values (${bidId}, 'slowdown', ${bid.next_action_date ? dayOf(bid.next_action_date) : null}, ${nextDate}, ${`Client not responding after ${unanswered} follow-ups: reminders slowed to ${factor}x the usual gap`}, ${user.username})`;
@@ -3352,7 +3335,7 @@ async function handleClientPriority(bidId, request, sql, user) {
 // An owner moves a bid's follow-up date because the client asked (Ben, 2026-10-26). A reason is
 // required and every change is recorded with who made it, so repeated postponing is visible to the
 // follow-up manager.
-// The client's award status (Ben, 2026-12-15). Awarded: the bid is chased on the priority schedule. Not awarded
+// The client's award status (Ben, 2026-12-15). Awarded: the bid goes to Watch List. Not awarded
 // (the client didn't win the project): the bid goes to Lost (CNA). "Einbau not awarded" (the client won it and
 // went with someone else): Lost (ENA). Neither archives anything. Lost moves go through the normal stage move,
 // so they are written to Procore first and refused cleanly if Procore refuses.
@@ -3440,9 +3423,9 @@ async function handleAwardStatus(bidId, request, sql, env, user) {
       if (!moved.ok) return moved;
       bid.stage = movedTo = "delayed";
     }
-    // Chased on the priority schedule from now: pull the next follow-up in if it is further away than that.
+    // Pull the next follow-up in if it is further away than the usual gap.
     const settings = await getCrmSettings(sql);
-    const days = settings.priorityCadence[bid.stage];
+    const days = settings.cadence[bid.stage];
     if (days) {
       const soonest = new Date(userToday(user) + "T00:00:00Z");
       soonest.setUTCDate(soonest.getUTCDate() + days);
@@ -3452,7 +3435,7 @@ async function handleAwardStatus(bidId, request, sql, env, user) {
   }
   await sql`update bids set client_award_status = ${status}, next_action_date = ${next}, updated_at = now() where id = ${bidId}`;
   const label = { unknown: "Unknown", no_decision: "No decision", awarded: "Awarded" }[status];
-  await note(status === "awarded" ? "Client award status: Awarded. This bid is on Watch List and chased on the priority schedule." : `Client award status: ${label}`);
+  await note(status === "awarded" ? "Client award status: Awarded. This bid is on Watch List." : `Client award status: ${label}`);
   return json({ ok: true, client_award_status: status, next_action_date: next, moved_to: movedTo });
 }
 
@@ -3643,7 +3626,7 @@ async function runAgeing(env, sql, { limit = AGEING_MOVES_PER_RUN, by = "daily r
     }
     refusals = 0;
     // Growing older isn't a contact: an automatic move leaves the follow-up date alone, overdue ones included (Ben, 2026-12-22).
-    const next = bid.next_action_date ? dayOf(bid.next_action_date) : autoFollowUpDate(cadenceFor(settings, await bidPriority(sql, bid)), it.to, null);
+    const next = bid.next_action_date ? dayOf(bid.next_action_date) : autoFollowUpDate(settings.cadence, it.to, null);
     await sql`update bids set stage = ${it.to}, source_status = ${write.statusCode}, procore_status_changed_at = now(),
         submitted_date = coalesce(submitted_date, ${it.submitted}::date), next_action_date = ${next}, updated_at = now()
       where id = ${it.id}`;
@@ -3742,7 +3725,6 @@ async function handleFollowupsList(url, sql, user) {
   const rows = await sql`
     select b.*, c.name as company_name, c.hot_lead as company_hot_lead, ct.email as contact_email,
       ct.first_name as contact_first_name, ct.last_name as contact_last_name,
-      (b.client_award_status = 'awarded' or b.client_priority is true or (b.client_priority is not false and (b.scout_tier is not distinct from 'A' or (coalesce(c.hot_lead, false) and not coalesce(c.blacklisted, false))))) as priority,
       (b.stage = 'estimating') as estimating_hold,
       (coalesce(c.hot_lead, false) and not coalesce(c.blacklisted, false) and b.client_priority is not false) as hot_client,
       c.province as company_province,
@@ -3918,14 +3900,13 @@ async function reconcileBoardRows(sql, rows, { dry = false, importNew = false } 
       entered: bid.procore_status_changed_at ? etDay(bid.procore_status_changed_at) : null,
       movedOn: row.status_changed_at ? etDay(row.status_changed_at) : todayIso(),
     }) : null;
-    const syncPriority = stageChanged ? await bidPriority(sql, bid) : false;
     const [after] = await sql`
       update bids set
         stage = ${stageKnown ? newStage : bid.stage},
         source_status = ${row.status || null},
         source_archived = ${Boolean(row.archived)},
         submitted_date = coalesce(${submittedOn}::date, submitted_date),
-        next_action_date = ${stageChanged ? autoFollowUpDate(cadenceFor(settings, syncPriority), newStage, bid.next_action_date) : bid.next_action_date},
+        next_action_date = ${stageChanged ? autoFollowUpDate(settings.cadence, newStage, bid.next_action_date) : bid.next_action_date},
         handoff_triggered_at = ${stageChanged && newStage === "complete" ? bid.handoff_triggered_at || new Date().toISOString() : bid.handoff_triggered_at},
         handoff_status = ${stageChanged && newStage === "complete" ? bid.handoff_status || "pending" : bid.handoff_status},
         decided_at = ${stageChanged ? (newStage === "complete" || newStage === "lost" ? new Date().toISOString() : null) : bid.decided_at},
@@ -4021,7 +4002,7 @@ async function importProcoreBid(sql, settings, row) {
     const company = await findOrCreateCompany(sql, { name: row.customer_name, procore_vendor_id: row.customer_company_id || undefined, create: false });
     companyId = company ? company.id : null;
   }
-  const next = autoFollowUpDate(cadenceFor(settings, false), stage, null);
+  const next = autoFollowUpDate(settings.cadence, stage, null);
   const [bid] = await sql`
     insert into bids (rfq_ref, project_name, company_id, stage, source_status, source_archived, procore_bid_board_id, procore_project_id, estimated_value, created_at, next_action_date, procore_customer_name)
     values (${rfqRef}, ${row.name || "(unnamed Procore bid)"}, ${companyId}, ${stage}, ${row.status || null}, false, ${boardId}, ${row.project_id || null}, ${row.total}, ${row.created_at || new Date().toISOString()}, ${next}, ${row.customer_name || null})
@@ -4117,17 +4098,11 @@ async function handleSettingsPatch(request, sql, user) {
     return { value: out };
   };
   let cadence = current.cadence;
-  let priority = current.priorityCadence;
   let hold = current.estimatingHoldDays;
   if (body.followup_cadence_days !== undefined) {
     const r = merge(current.cadence, body.followup_cadence_days, "followup_cadence_days");
     if (r.error) return r.error;
     cadence = r.value;
-  }
-  if (body.followup_cadence_priority !== undefined) {
-    const r = merge(current.priorityCadence, body.followup_cadence_priority, "followup_cadence_priority");
-    if (r.error) return r.error;
-    priority = r.value;
   }
   if (body.estimating_hold_days !== undefined) {
     const d = Number(body.estimating_hold_days);
@@ -4137,7 +4112,6 @@ async function handleSettingsPatch(request, sql, user) {
   await sql`
     update crm_settings set
       followup_cadence_days = ${JSON.stringify(cadence)}::jsonb,
-      followup_cadence_priority = ${JSON.stringify(priority)}::jsonb,
       estimating_hold_days = ${hold},
       updated_at = now(), updated_by = ${user.username}
     where singleton = 1`;
@@ -4664,6 +4638,12 @@ SELF_MIGRATIONS.push({
 SELF_MIGRATIONS.push({
   id: "045_client_priority",
   statements: [`alter table bids add column if not exists client_priority boolean`],
+});
+// Weekly while in Submitted, then every 2 weeks, and On Hold every 30 days (Ben, 2026-12-23). Dates already on bids stay.
+SELF_MIGRATIONS.push({
+  id: "046_one_cadence",
+  statements: [`update crm_settings set followup_cadence_days = coalesce(followup_cadence_days, '{}'::jsonb)
+    || '{"estimating": 7, "bid_submitted": 14, "accepted": 14, "in_progress": 30, "delayed": 14}'::jsonb`],
 });
 SELF_MIGRATIONS.push({
   // How often the shared SCOUT key is still used, per route per day (see noteKeyUse).
